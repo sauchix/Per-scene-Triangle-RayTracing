@@ -28,6 +28,7 @@
 import faulthandler, signal
 faulthandler.enable()
 faulthandler.register(signal.SIGUSR1)
+print("faulthandler registered on SIGUSR1", flush=True)
 
 import os
 import torch
