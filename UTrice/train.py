@@ -25,6 +25,9 @@
 #
 # For inquiries contact lch01234@gmail.com
 #
+import faulthandler, signal
+faulthandler.enable()
+faulthandler.register(signal.SIGUSR1)
 
 import os
 import torch
