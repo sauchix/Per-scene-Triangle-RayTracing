@@ -295,22 +295,8 @@ def training(
                 new_round = False
 
             if iteration < opt.iterations:
-                # Gradient clipping — prevents exploding updates that drive vertices to Inf
-                torch.nn.utils.clip_grad_norm_(
-                    [p for g in triangles.optimizer.param_groups for p in g['params']],
-                    max_norm=10.0
-                )
                 triangles.optimizer.step()
                 triangles.optimizer.zero_grad(set_to_none=True)
-
-                with torch.no_grad():
-                    for g in triangles.optimizer.param_groups:
-                        for p in g['params']:
-                            if not torch.isfinite(p).all():
-                                # Log it so you know when it fires
-                                n_bad = (~torch.isfinite(p)).sum().item()
-                                print(f"[iter {iteration}] sanitized {n_bad} non-finite values in param of shape {tuple(p.shape)}", flush=True)
-                                torch.nan_to_num_(p.data, nan=0.0, posinf=1e3, neginf=-1e3)
 
     print("Training is done")
 
