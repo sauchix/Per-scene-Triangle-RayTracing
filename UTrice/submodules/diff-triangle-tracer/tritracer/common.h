@@ -123,6 +123,36 @@ static __device__ __inline__ void computeWindowFuncBary(
   Cx = __powf(bubble, sigmas[prim_idx]);
 }
 
+// Legacy signature shim for envlight/reflect/refract auxiliary shaders.
+static __device__ __inline__ void computeWindowFunc(
+    const int prim_idx,
+    const int prim_vert_offset,
+    const float3 *vertices,
+    const float3 hit_p,
+    const float *sigmas,
+    float &Cx,
+    float3 &face_normal,
+    float &phi_final,
+    float &phi_max,
+    float distances[3]) {
+
+  float bubble;
+  float bary_coords[3];
+  computeWindowFuncBary(
+      prim_idx, prim_vert_offset, vertices, hit_p, sigmas,
+      Cx, face_normal, bubble, bary_coords);
+
+  // Legacy outputs — unused under the product-form window.
+  phi_final = bubble;
+  phi_max   = bubble;
+  if (distances != nullptr) {
+    distances[0] = bary_coords[0];
+    distances[1] = bary_coords[1];
+    distances[2] = bary_coords[2];
+  }
+}
+
+
 static __device__ __inline__ bool
 hit_sphere(const float r, const float3 cnt, float3 &ray_org, float3 &ray_dir, float &t) {
   // Solve t^2*d.d + 2*t*(o-p).d + (o-p).(o-p)-R^2 = 0
