@@ -41,7 +41,7 @@ void create_module(TracerState &state, const std::string &ptx) {
 
   state.pipeline_compile_options.usesMotionBlur = false;
   state.pipeline_compile_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-  state.pipeline_compile_options.numPayloadValues = 2 * CHUNK_SIZE; // use how many 32bit registers
+  state.pipeline_compile_options.numPayloadValues = 3 * CHUNK_SIZE;   // (prim_idx, t, Cx) per hit
   state.pipeline_compile_options.numAttributeValues = 2;            // primitive attributes words
 
 #ifdef DEBUG // Enables debug exceptions during optix launches. This may incur significant

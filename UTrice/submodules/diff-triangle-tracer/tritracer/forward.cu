@@ -3,6 +3,13 @@
  Licensed under the Apache License, Version 2.0. 
 
  For inquiries contact lch01234@gmail.com
+
+ Modified for Design B1:
+ - Window function Cx is read from the payload (computed in anyhit from
+   OptiX-native barycentrics). No call to computeWindowFuncBary in raygen.
+ - Face normal is still needed for shading; recomputed from vertices, which
+   are typically already cache-resident.
+ - Fixes previously missing depth accumulation: D += blending_weight * hit_t.
 */
 #include "auxiliary.h"
 #include "closestk.h"
@@ -106,28 +113,19 @@ __device__ __inline__ void traceChunk(
 
       contributor++;
 
-      int prim_idx = hit.prim_index;
-      float hit_t = hit.t;
+      int   prim_idx = hit.prim_index;
+      float hit_t    = hit.t;
+      float Cx       = hit.Cx;              // Computed in anyhit from native barycentrics.
+
       last_hit_t = fmaxf(last_hit_t + STEP_EPSILON, hit_t);
-      if (hit_t < near_n) 
+      if (hit_t < near_n)
         continue;
 
       int cumsum_for_triangle = cumsum_of_points_per_triangle[prim_idx];
-      int prim_offset = cumsum_for_triangle;
-
-      float3 hit_p = ray_org + hit_t * ray_dir;
-      float Cx = 1.f;
-      float3 face_normal = {0};
-      float min_bary = 0.f;
-      float bary_coords[3] = {0.f};
-      computeWindowFuncBary(prim_idx, prim_offset, vertices, hit_p, sigmas,
-                            Cx, face_normal, min_bary, bary_coords);
+      int prim_offset         = cumsum_for_triangle;
 
       // Eq. (2) from 3D Gaussian splatting paper.
-      // Obtain alpha by multiplying with Gaussian opacity
-      // and its exponential falloff from mean.
-      // Avoid numerical instabilities (see paper appendix).
-      float alpha = min(0.99f, opacities[prim_idx] * Cx);
+      float alpha = fminf(0.99f, opacities[prim_idx] * Cx);
       if (alpha < 1.0f / 255.0f)
         continue;
 
@@ -136,7 +134,7 @@ __device__ __inline__ void traceChunk(
         return;
       }
 
-      density_factor[prim_idx] = 1; // Only check if hit, no need sync
+      density_factor[prim_idx] = 1; // Only check if hit, no need to sync.
 
       computeScaling(
           prim_idx, vertices, num_points_per_triangle, cumsum_of_points_per_triangle, sigmas, ray_org, scaling);
@@ -146,9 +144,18 @@ __device__ __inline__ void traceChunk(
       // Update the maximum blending weight in a thread-safe way
       atomicMax(((int *)max_blending) + prim_idx, *((int *)(&blending_weight)));
 
+      // Face normal: recompute from vertices (cheap; vertices often cache-resident).
+      float3 A = vertices[prim_offset + 0];
+      float3 B = vertices[prim_offset + 1];
+      float3 C_v = vertices[prim_offset + 2];
+      float3 face_normal = normalize(cross(B - A, C_v - A));
+
       blendf3(N, face_normal, blending_weight);
       float3 col = computeColorFromSH(prim_idx, sh_degree, max_coeffs, ray_dir, shs, nullptr);
       blendf3(C, col, blending_weight);
+
+      // Fix: accumulate depth so final_depth is available to the backward.
+      D += blending_weight * hit_t;
 
       T = test_T;
     }

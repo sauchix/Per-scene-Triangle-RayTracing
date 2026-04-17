@@ -3,6 +3,9 @@
  Licensed under the Apache License, Version 2.0. 
 
  For inquiries contact lch01234@gmail.com
+
+ Modified for Design B1: RayHit carries Cx so the window function can be
+ evaluated in anyhit using OptiX-native barycentrics.
 */
 #pragma once
 
@@ -63,8 +66,9 @@ struct Params {
 
 // Define the primitive info
 struct RayHit {
-  uint32_t prim_index; // intersection primitive ID
-  float t;             // t range along the ray
+  uint32_t prim_index;  // intersection primitive ID
+  float t;              // t range along the ray
+  float Cx;             // window function value, computed in anyhit (Design B1)
   static constexpr float infinite_dist = 1e6f;
   static constexpr unsigned int invalid_id = 0xFFFFFFFF;
 };

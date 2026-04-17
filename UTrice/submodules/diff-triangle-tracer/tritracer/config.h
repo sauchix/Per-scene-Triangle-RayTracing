@@ -7,7 +7,7 @@
 
 #pragma once
 
-#define CHUNK_SIZE 16 
+#define CHUNK_SIZE 10
 #define STEP_EPSILON 1e-9
 
 #define BLOCK_X 16

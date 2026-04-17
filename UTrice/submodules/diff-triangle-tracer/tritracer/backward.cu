@@ -3,6 +3,13 @@
  Licensed under the Apache License, Version 2.0.
 
  For inquiries contact lch01234@gmail.com
+
+ Modified for Design B1:
+ - computeWindowFuncBaryBwd now implements the product-form (cubic Bernstein
+   bubble) gradient: all three barycentrics contribute, not just the min.
+ - The main hit loop takes Cx from the payload (computed in anyhit) for
+   compositing and opacity gradients. For the vertex-gradient path, it
+   reconstructs hit_p and (u,v,w) from (prim_idx, t) via sub-triangle areas.
 */
 
 #include "auxiliary.h"
@@ -28,8 +35,7 @@ static __forceinline__ __device__ void addCoeffGrd(float3 *coefficientsGrad, int
   atomicAdd(&coefficientsGrad[idx].z, val.z);
 }
 
-// Backward pass for conversion of spherical harmonics to RGB for
-// each Triangle.
+// Backward pass for conversion of spherical harmonics to RGB for each triangle.
 __device__ __inline__ void computeColorFromSHBwd(
     const int idx, // primitive index
     const int deg,
@@ -50,12 +56,10 @@ __device__ __inline__ void computeColorFromSHBwd(
   float y = dir.y;
   float z = dir.z;
 
-  // Target location for this Gaussian to write SH gradients to
   float3 *dL_dsh = dL_dshs + idx * max_coeffs;
 
-  // No tricks here, just high school-level calculus.
   float dRGBdsh0 = SH_C0;
-  addCoeffGrd(dL_dsh, 0, dRGBdsh0 * dL_dRGB); // dL_dsh0
+  addCoeffGrd(dL_dsh, 0, dRGBdsh0 * dL_dRGB);
   if (deg > 0) {
     float dRGBdsh1 = -SH_C1 * y;
     float dRGBdsh2 = SH_C1 * z;
@@ -101,6 +105,17 @@ __device__ __inline__ void computeColorFromSHBwd(
   }
 }
 
+// Backward for the product-form (cubic Bernstein bubble) window function.
+//   Cx     = bubble ^ sigma
+//   bubble = 27 * u * v * w       (u + v + w == 1, from sub-triangle areas)
+//
+// Gradient chain:
+//   dL/dbubble = dL/dCx * sigma * bubble^(sigma - 1)
+//   dL/du      = dL/dbubble * 27 * v * w       (cyclic for v, w)
+//
+// Each d(bary_j)/d(vertex) has two contributions: one via the sub-triangle
+// cross product in the numerator, and one via the n=cross(B-A,C-A) in the
+// denominator. Both are handled below.
 __device__ __inline__ void computeWindowFuncBaryBwd(
     const float3 ray_org,
     const float3 ray_dir,
@@ -110,8 +125,8 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
     const float3 hit_p,
     const float dL_dCx,
     const float Cx,
-    const float min_bary,
-    const float bary_coords[3],
+    const float bubble,              // 27 * u * v * w in [0, 1]
+    const float bary_coords[3],      // [u opp A, v opp B, w opp C]
     const float *sigmas,
     const float3 dL_dnormal3D,
     float *dL_dsigma,
@@ -122,110 +137,74 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
   const float3 B = vertices[prim_vert_offset + 1];
   const float3 C = vertices[prim_vert_offset + 2];
 
-  float sigma = sigmas[prim_idx];
+  const float u = bary_coords[0];
+  const float v = bary_coords[1];
+  const float w = bary_coords[2];
+  const float sigma = sigmas[prim_idx];
 
-  // Gradient through Cx = normalized_bary^sigma
-  float normalized_bary = fminf(1.0f, 3.0f * min_bary);
-  float dL_dmin_bary = 0.0f;
-  if (min_bary > 1e-8f && normalized_bary < 1.0f) {
-    dL_dmin_bary = dL_dCx * sigma * __powf(normalized_bary, sigma - 1.0f) * 3.0f;
+  // dL/dCx -> dL/dbubble via Cx = bubble^sigma.
+  // Guard both endpoints: at 0 the window is identically zero; at 1 the
+  // fminf(1, ...) clamp in forward has zero subgradient.
+  float dL_dbubble = 0.0f;
+  if (bubble > 1e-8f && bubble < 1.0f - 1e-8f) {
+    dL_dbubble = dL_dCx * sigma * __powf(bubble, sigma - 1.0f);
   }
 
-  // Which barycentric was min
-  int min_idx = 0;
-  if (bary_coords[1] < bary_coords[min_idx]) min_idx = 1;
-  if (bary_coords[2] < bary_coords[min_idx]) min_idx = 2;
+  // dL/dbubble -> dL/d(each barycentric) via bubble = 27 * u * v * w.
+  // Skip branch if any bary leaked negative (forward clamp zeroed bubble anyway).
+  float dL_du = 0.0f, dL_dv = 0.0f, dL_dw = 0.0f;
+  if (u >= 0.0f && v >= 0.0f && w >= 0.0f) {
+    dL_du = dL_dbubble * 27.0f * v * w;
+    dL_dv = dL_dbubble * 27.0f * u * w;
+    dL_dw = dL_dbubble * 27.0f * u * v;
+  }
 
-  // n = cross(B-A, C-A), denom = dot(n, n)
+  // Sub-triangle-area backward.
+  // For bary_j = s_j / |n|^2 with s_j = dot(sub_cross_j, n):
+  //   adj_n_j = d(bary_j)/dn = (sub_cross_j - 2*s_j*n_hat) / |n|^2
+  // The n-pathway contributions for u, v, w are summed.
   float3 n = cross(B - A, C - A);
-  float L = length(n);
+  float  L = length(n);
   if (L < 1e-4f) return;
-  float inv_L = 1.0f / L;
-  float3 n_hat = n * inv_L;
+  float  inv_L  = 1.0f / L;
+  float  inv_L2 = inv_L * inv_L;
+  float3 n_hat  = n * inv_L;
 
-  // Numerators: s_j = dot(cross(ej1, ej2), n)
-  // u = dot(cross(B-P, C-P), n) / denom
-  // v = dot(cross(C-P, A-P), n) / denom
-  // w = 1 - u - v
+  float3 sub_cross_u = cross(B - hit_p, C - hit_p);
+  float  s_u         = dot(sub_cross_u, n_hat);
+  float3 adj_n_u     = (sub_cross_u - 2.0f * s_u * n_hat) * inv_L2;
 
-  // We need d(bary[min_idx])/d(A,B,C)
-  // bary_j = s_j / denom  where s_j = dot(sub_cross_j, n)
-  // d(bary_j)/dX = [d(s_j)/dX * denom - s_j * d(denom)/dX] / denom^2
-  //              = d(s_j)/dX / denom - bary_j * d(denom)/dX / denom
+  float3 sub_cross_v = cross(C - hit_p, A - hit_p);
+  float  s_v         = dot(sub_cross_v, n_hat);
+  float3 adj_n_v     = (sub_cross_v - 2.0f * s_v * n_hat) * inv_L2;
 
-  float3 dL_dA = {0,0,0}, dL_dB = {0,0,0}, dL_dC = {0,0,0};
+  float3 sub_cross_w = cross(A - hit_p, B - hit_p);
+  float  s_w         = dot(sub_cross_w, n_hat);
+  float3 adj_n_w     = (sub_cross_w - 2.0f * s_w * n_hat) * inv_L2;
 
-  // For w = 1 - u - v, gradient is -dL_du - dL_dv
-  // But easier: handle each case directly
+  float3 dL_dA = {0, 0, 0}, dL_dB = {0, 0, 0}, dL_dC = {0, 0, 0};
 
-  if (min_idx == 0) {
-    // u = dot(cross(B-P, C-P), n) / denom
-    float3 sub_cross = cross(B - hit_p, C - hit_p);
-    float s = dot(sub_cross, n_hat);
-    float3 adj_n = (sub_cross - 2.0f * s * n_hat) * inv_L * inv_L;
+  // n-pathway: combined across u, v, w.
+  // (d/dA)|n| contributions come from cross identities below.
+  float3 adj_n_tot = dL_du * adj_n_u + dL_dv * adj_n_v + dL_dw * adj_n_w;
+  dL_dA +=  cross(B - C, adj_n_tot);
+  dL_dB +=  cross(C - A, adj_n_tot);
+  dL_dC += -cross(B - A, adj_n_tot);
 
-    // sub-cross pathway (B and C affect sub_cross)
-    float3 ds_dB_sub = cross(C - hit_p, n_hat);
-    float3 ds_dC_sub = cross(n_hat, B - hit_p);
+  // Sub-cross pathway: one block per barycentric.
+  // u = dot(cross(B-P, C-P), n) / |n|^2  ->  B and C appear in sub_cross_u.
+  dL_dB += dL_du * cross(C - hit_p, n_hat) * inv_L;
+  dL_dC += dL_du * cross(n_hat, B - hit_p) * inv_L;
 
-    dL_dB += dL_dmin_bary * ds_dB_sub * inv_L;
-    dL_dC += dL_dmin_bary * ds_dC_sub * inv_L;
+  // v = dot(cross(C-P, A-P), n) / |n|^2  ->  C and A.
+  dL_dC += dL_dv * cross(A - hit_p, n_hat) * inv_L;
+  dL_dA += dL_dv * cross(n_hat, C - hit_p) * inv_L;
 
-    // n pathway via adj_n
-    dL_dA += dL_dmin_bary * cross(B - C, adj_n);
-    dL_dB += dL_dmin_bary * cross(C - A, adj_n);
-    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n));
+  // w = dot(cross(A-P, B-P), n) / |n|^2  ->  A and B.
+  dL_dA += dL_dw * cross(B - hit_p, n_hat) * inv_L;
+  dL_dB += dL_dw * cross(n_hat, A - hit_p) * inv_L;
 
-
-  } else if (min_idx == 1) {
-    // v = dot(cross(C-P, A-P), n_hat) / L
-    float3 sub_cross = cross(C - hit_p, A - hit_p);
-    float s = dot(sub_cross, n_hat);
-    float3 adj_n = (sub_cross - 2.0f * s * n_hat) * inv_L * inv_L;
-
-    // Sub-cross pathway (C and A affect sub_cross)
-    float3 ds_dC_sub = cross(A - hit_p, n_hat);
-    float3 ds_dA_sub = cross(n_hat, C - hit_p);
-
-    dL_dC += dL_dmin_bary * ds_dC_sub * inv_L;
-    dL_dA += dL_dmin_bary * ds_dA_sub * inv_L;
-
-    // n pathway via adj_n
-    dL_dA += dL_dmin_bary * cross(B - C, adj_n);
-    dL_dB += dL_dmin_bary * cross(C - A, adj_n);
-    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n));
-
-  } else {
-    // w = 1 - u - v, so dw/dX = -du/dX - dv/dX
-    float3 sub_cross_u = cross(B - hit_p, C - hit_p);
-    float3 sub_cross_v = cross(C - hit_p, A - hit_p);
-    float s_u = dot(sub_cross_u, n_hat);
-    float s_v = dot(sub_cross_v, n_hat);
-
-    float3 adj_n_u = (sub_cross_u - 2.0f * s_u * n_hat) * inv_L * inv_L;
-    float3 adj_n_v = (sub_cross_v - 2.0f * s_v * n_hat) * inv_L * inv_L;
-    float3 adj_n_total = -(adj_n_u + adj_n_v);
-
-    // Sub-cross pathway for u (B and C)
-    float3 ds_u_dB_sub = cross(C - hit_p, n_hat);
-    float3 ds_u_dC_sub = cross(n_hat, B - hit_p);
-
-    // Sub-cross pathway for v (C and A)
-    float3 ds_v_dC_sub = cross(A - hit_p, n_hat);
-    float3 ds_v_dA_sub = cross(n_hat, C - hit_p);
-
-    // Negate all sub-cross contributions (dw = -du - dv)
-    dL_dB += dL_dmin_bary * (-ds_u_dB_sub * inv_L);
-    dL_dC += dL_dmin_bary * (-(ds_u_dC_sub + ds_v_dC_sub) * inv_L);
-    dL_dA += dL_dmin_bary * (-ds_v_dA_sub * inv_L);
-
-    // n pathway via adj_n_total
-    dL_dA += dL_dmin_bary * cross(B - C, adj_n_total);
-    dL_dB += dL_dmin_bary * cross(C - A, adj_n_total);
-    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n_total));
-  }
-
-  // Normal gradient (unchanged)
+  // Face-normal gradient (unchanged from UTrice's original).
   {
     float dN_dn[9];
     dnormvdv(n_hat, n, dN_dn);
@@ -310,27 +289,32 @@ __device__ __inline__ void traceChunkBwd(
 
       contributor++;
 
-      int prim_idx = hit.prim_index;
-      float hit_t = hit.t;
+      int   prim_idx = hit.prim_index;
+      float hit_t    = hit.t;
+      float Cx       = hit.Cx;              // from anyhit, used for compositing
+
       last_hit_t = fmaxf(last_hit_t + STEP_EPSILON, hit_t);
-      if (hit_t < near_n) 
+      if (hit_t < near_n)
         continue;
 
       int cumsum_for_triangle = cumsum_of_points_per_triangle[prim_idx];
       int prim_vert_offset = cumsum_for_triangle;
 
+      // Reconstruct hit_p and (u,v,w) to drive the vertex gradient.
+      // Cx from payload is authoritative for compositing; Cx_recomputed is
+      // discarded (they should match to float precision).
       float3 hit_p = ray_org + hit_t * ray_dir;
-      float Cx = 1.f;
       float3 face_normal = {0};
-      float min_bary = 0.f;
-      float bary_coords[3] = {0.f};
+      float  bubble = 0.f;
+      float  bary_coords[3] = {0.f};
+      float  Cx_recomputed = 1.f;
       computeWindowFuncBary(
           prim_idx, prim_vert_offset, vertices, hit_p, sigmas,
-          Cx, face_normal, min_bary, bary_coords);
+          Cx_recomputed, face_normal, bubble, bary_coords);
 
       const float opacity = opacities[prim_idx];
 
-      float alpha = min(0.99f, opacity * Cx);
+      float alpha = fminf(0.99f, opacity * Cx);
       if (alpha < 1.0f / 255.0f)
         continue;
 
@@ -364,20 +348,19 @@ __device__ __inline__ void traceChunkBwd(
 
       atomicAdd(&(dL_dopacity[prim_idx]), dL_dalpha * Cx);
 
-      // NEW: sigma gradient using min_bary instead of phi_final
+      // sigma gradient through Cx = bubble^sigma: dL/dsigma = dL/dCx * Cx * ln(bubble).
       const float dL_dCx = opacity * dL_dalpha;
-      float normalized_bary = fminf(1.0f, 3.0f * min_bary);
-      if (normalized_bary > 1e-8f) {
-        float dL_dsigma_value = dL_dCx * Cx * __logf(normalized_bary);
+      if (bubble > 1e-8f) {
+        float dL_dsigma_value = dL_dCx * Cx * __logf(bubble);
         atomicAdd(&dL_dsigma[prim_idx], dL_dsigma_value);
       }
 
-      // NEW: call barycentric backward (no dL_dphi_x needed anymore)
+      // Vertex gradient via product-form backward.
       float3 dL_dnormal = dL_dnormal2D * blending_weight;
       computeWindowFuncBaryBwd(
           ray_org, ray_dir, prim_idx, prim_vert_offset,
           vertices, hit_p,
-          dL_dCx, Cx, min_bary, bary_coords, sigmas,
+          dL_dCx, Cx, bubble, bary_coords, sigmas,
           dL_dnormal, dL_dsigma,
           (float3 *)dL_dtriangle, pix_id);
 
