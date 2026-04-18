@@ -565,7 +565,7 @@ class TriangleModel:
             {'params': [self._features_rest], 'lr': lr_features / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': lr_opacity, "name": "opacity"},
             {'params': [self._triangles_points], 'lr': lr_triangles_points_init, "name": "triangles_points"},
-            {'params': [self._sigma], 'lr': lr_sigma, "name": "sigma"},
+            {'params': [self._sigma], 'lr': 0.0, "name": "sigma"},
             {'params': [self._exponents], 'lr': lr_exponents, "name": "exponents"},
             {'params': [self._mask], 'lr':  0, "name": "mask"}
         ]
