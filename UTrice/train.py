@@ -29,7 +29,7 @@ import faulthandler, signal
 faulthandler.enable()
 faulthandler.register(signal.SIGUSR1)
 print("faulthandler registered on SIGUSR1", flush=True)
-
+ 
 import os
 import torch
 from random import randint
@@ -43,16 +43,16 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
-
+ 
 try:
     from torch.utils.tensorboard import SummaryWriter
-
+ 
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
 import lpips
-
-
+ 
+ 
 def training(
     dataset,
     opt,
@@ -66,7 +66,7 @@ def training(
 ):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
-
+ 
     # Load parameters, triangles and scene
     triangles = TriangleModel(dataset.sh_degree)
     scene = Scene(dataset, triangles, opt.set_opacity, opt.triangle_size, opt.nb_points, opt.set_sigma, no_dome)
@@ -76,49 +76,49 @@ def training(
     triangles.training_setup(
         opt, opt.lr_mask, opt.feature_lr, opt.opacity_lr, opt.lr_sigma, opt.lr_triangles_points_init, lr_exponents
     )
-
+ 
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         triangles.restore(model_params, opt)
-
+ 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-
+ 
     iter_start = torch.cuda.Event(enable_timing=True)
     iter_end = torch.cuda.Event(enable_timing=True)
-
+ 
     viewpoint_stack = scene.getTrainCameras().copy()
     number_of_views = len(viewpoint_stack)
-
+ 
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
-
+ 
     total_dead = 0
-
+ 
     opacity_now = True
-
+ 
     new_round = False
     removed_them = False
-
+ 
     large_scene = triangles.large
-
+ 
     if large_scene and outdoor:
         loss_fn = l2_loss
     else:
         loss_fn = l1_loss
-
+ 
     rebuild_gas_flag = False
-
+ 
     for iteration in range(first_iter, opt.iterations + 1):
         iter_start.record()
-
+ 
         triangles.update_learning_rate(iteration)
-
+ 
         # Every 1000 its we increase the levels of SH up to a maximum degree
         if iteration % 1000 == 0:
             triangles.oneupSHdegree()
-
+ 
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
             if not new_round and removed_them:
@@ -126,50 +126,50 @@ def training(
                 removed_them = False
             else:
                 new_round = False
-
+ 
         viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
-
+ 
         # Render
         if (iteration - 1) == debug_from:
             pipe.debug = True
-
+ 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
-
+ 
         if iteration==first_iter:
             rebuild_gas_flag = True
         
         render_pkg = render(viewpoint_cam, triangles, pipe, bg, rebuild_gas= 0 if rebuild_gas_flag else 1)
         rebuild_gas_flag = False
         image = render_pkg["render"]
-
+ 
         # hit by at least one ray
         dens_factor = render_pkg["density_factor"].detach()
         # see paper's Occlusion comparison part
         image_size = render_pkg["scaling"].detach()
         importance_score = render_pkg["max_blending"].detach()
-
+ 
         if new_round:
             mask = dens_factor > 0 
             # seen by one perspective
             triangles.triangle_area[mask] += 1 
-
+ 
         mask = image_size > triangles.image_size
         triangles.image_size[mask] = image_size[mask]
         mask = importance_score > triangles.importance_score
         triangles.importance_score[mask] = importance_score[mask]
-
+ 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
         pixel_loss = loss_fn(image, gt_image)
-
+ 
         ##############################################################
         # WE ADD A LOSS FORCING LOW OPACITIES                        #
         ##############################################################
         loss_image = (1.0 - opt.lambda_dssim) * pixel_loss + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
-
+ 
         # loss opacity
         loss_opacity = torch.abs(triangles.get_opacity).mean() * args.lambda_opacity
-
+ 
         # loss normal and distortion
         rend_normal = render_pkg["rend_normal"]
         surf_normal = render_pkg["surf_normal"]
@@ -180,17 +180,17 @@ def training(
         dist_loss = lambda_dist * (rend_dist).mean()
         normal_error = (1 - (rend_normal * surf_normal).sum(dim=0))[None]
         normal_loss = lambda_normal * (normal_error).mean()
-
+ 
         loss_size = 1 / equilateral_regularizer(triangles.get_triangles_points).mean()
         loss_size = loss_size * opt.lambda_size
-
+ 
         if iteration < opt.densify_until_iter:
             loss = loss_image + loss_opacity + normal_loss + dist_loss + loss_size
         else:
             loss = loss_image + loss_opacity + normal_loss + dist_loss
-
+ 
         loss.backward()
-
+ 
         # Accumulate per-triangle vertex-gradient magnitude between densifications.
         # Feeds the gradient-gated densifier in add_new_gs: triangles whose
         # Dirichlet exponents have absorbed their content's anisotropy see
@@ -202,9 +202,33 @@ def training(
                 g = triangles._triangles_points.grad.view(-1, 9).norm(dim=1)
                 triangles.triangle_grad_accum += g
                 triangles.triangle_grad_denom += (g > 0).float()
-
+ 
+        # Exponent-learning diagnostic (every 1000 iters).
+        # Tracks whether the Dirichlet (a, b, c) are actually moving and by how much.
+        # Expected: std grows over training (triangles differentiating their shape),
+        # min/max spread out, floor fraction stays ~0, grad ratio exp/sig ~0.5-1.0.
+        if iteration % 1000 == 0:
+            with torch.no_grad():
+                exp_act = triangles.get_exponents          # activated (a, b, c) per triangle
+                sig_act = triangles.get_sigma              # activated sigma per triangle
+                print(f"\n[iter {iteration}] primitives: {triangles.get_number_of_points}")
+                print(f"  exponents activated: mean={exp_act.mean(dim=0).tolist()}  "
+                      f"std={exp_act.std(dim=0).tolist()}  "
+                      f"min={exp_act.min().item():.4f}  max={exp_act.max().item():.4f}")
+                print(f"  fraction of exponents at floor (<0.05): "
+                      f"{(exp_act < 0.05).float().mean().item():.3f}")
+                print(f"  sigma activated: mean={sig_act.mean().item():.4f}  "
+                      f"std={sig_act.std().item():.4f}")
+                if triangles._exponents.grad is not None:
+                    grad_e = triangles._exponents.grad
+                    grad_s = triangles._sigma.grad
+                    print(f"  |dL/d(a,b,c)| mean: {grad_e.abs().mean().item():.4e}")
+                    print(f"  |dL/dsigma|   mean: {grad_s.abs().mean().item():.4e}")
+                    print(f"  ratio (exp/sig): "
+                          f"{grad_e.abs().mean().item() / (grad_s.abs().mean().item() + 1e-12):.4f}")
+ 
         iter_end.record()
-
+ 
         with torch.no_grad():
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
@@ -216,7 +240,7 @@ def training(
                 progress_bar.update(10)
             if iteration == opt.iterations:
                 progress_bar.close()
-
+ 
             # Log and save
             training_report(
                 tb_writer,
@@ -236,13 +260,13 @@ def training(
                 scene.save(iteration)
             if iteration % 1000 == 0:
                 total_dead = 0
-
+ 
             if (
                 iteration < opt.densify_until_iter
                 and iteration % opt.densification_interval == 0
                 and iteration > opt.densify_from_iter
             ):
-
+ 
                 if number_of_views < 250:
                     dead_mask = torch.logical_or(
                         (triangles.importance_score < args.importance_threshold).squeeze(),
@@ -256,7 +280,7 @@ def training(
                         )
                     else:
                         dead_mask = (triangles.get_opacity <= args.opacity_dead).squeeze()
-
+ 
                 if iteration > 1000 and not new_round:
                     # not seen by two perspectives, remove
                     mask_test = triangles.triangle_area < 2 
@@ -264,9 +288,9 @@ def training(
                     if not outdoor:
                         mask_test = triangles.image_size > 2.7 # pi*0.875
                         dead_mask = torch.logical_or(dead_mask, mask_test.squeeze())
-
+ 
                 total_dead += dead_mask.sum()
-
+ 
                 if opt.proba_distr == 0:
                     oddGroup = True
                 elif opt.proba_distr == 1:
@@ -278,14 +302,14 @@ def training(
                     else:
                         oddGroup = opacity_now
                         opacity_now = True
-
+ 
                 removed_them = True
                 new_round = False
-
+ 
                 num = triangles.add_new_gs(cap_max=opt.max_shapes, oddGroup=oddGroup, dead_mask=dead_mask)
                 if num!=0:
                     rebuild_gas_flag = True
-
+ 
             if iteration > opt.densify_until_iter and iteration % opt.densification_interval == 0:
                 if number_of_views < 250:
                     dead_mask = torch.logical_or(
@@ -300,7 +324,7 @@ def training(
                         )
                     else:
                         dead_mask = (triangles.get_opacity <= args.opacity_dead).squeeze()
-
+ 
                 if not new_round:
                     mask_test = triangles.triangle_area < 2
                     dead_mask = torch.logical_or(dead_mask, mask_test.squeeze())
@@ -308,14 +332,14 @@ def training(
                 rebuild_gas_flag = True
                 removed_them = True
                 new_round = False
-
+ 
             if iteration < opt.iterations:
                 triangles.optimizer.step()
                 triangles.optimizer.zero_grad(set_to_none=True)
-
+ 
     print("Training is done")
-
-
+ 
+ 
 def prepare_output_and_logger(args):
     if not args.model_path:
         if os.getenv("OAR_JOB_ID"):
@@ -323,13 +347,13 @@ def prepare_output_and_logger(args):
         else:
             unique_str = str(uuid.uuid4())
         args.model_path = os.path.join("./output/", unique_str[0:10])
-
+ 
     # Set up output folder
     print("Output folder: {}".format(args.model_path))
     os.makedirs(args.model_path, exist_ok=True)
     with open(os.path.join(args.model_path, "cfg_args"), "w") as cfg_log_f:
         cfg_log_f.write(str(Namespace(**vars(args))))
-
+ 
     # Create Tensorboard writer
     tb_writer = None
     if TENSORBOARD_FOUND:
@@ -337,8 +361,8 @@ def prepare_output_and_logger(args):
     else:
         print("Tensorboard not available: not logging progress")
     return tb_writer
-
-
+ 
+ 
 def training_report(
     tb_writer, iteration, pixel_loss, loss, loss_fn, elapsed, testing_iterations, scene: Scene, renderFunc, renderArgs
 ):
@@ -346,7 +370,7 @@ def training_report(
         tb_writer.add_scalar("train_loss_patches/pixel_loss", pixel_loss.item(), iteration)
         tb_writer.add_scalar("train_loss_patches/total_loss", loss.item(), iteration)
         tb_writer.add_scalar("iter_time", elapsed, iteration)
-
+ 
     # Report test and samples of training set
     if iteration in testing_iterations:
         torch.cuda.empty_cache()
@@ -357,7 +381,7 @@ def training_report(
                 "cameras": [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)],
             },
         )
-
+ 
         for config in validation_configs:
             if config["cameras"] and len(config["cameras"]) > 0:
                 pixel_loss_test = 0.0
@@ -374,7 +398,7 @@ def training_report(
                     torch.cuda.synchronize()
                     runtime = start_event.elapsed_time(end_event)
                     total_time += runtime
-
+ 
                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
                     if tb_writer and (idx < 5):
                         tb_writer.add_images(
@@ -402,16 +426,16 @@ def training_report(
                         iteration, config["name"], pixel_loss_test, psnr_test, ssim_test, lpips_test
                     )
                 )
-
+ 
                 if tb_writer:
                     tb_writer.add_scalar(config["name"] + "/loss_viewpoint - l1_loss", pixel_loss_test, iteration)
                     tb_writer.add_scalar(config["name"] + "/loss_viewpoint - psnr", psnr_test, iteration)
-
+ 
         if tb_writer:
             tb_writer.add_histogram("scene/opacity_histogram", scene.triangles.get_opacity, iteration)
             tb_writer.add_scalar("total_points", scene.triangles.get_triangles_points.shape[0], iteration)
         torch.cuda.empty_cache()
-
+ 
 if __name__ == "__main__":
     # Set up command line argument parser
     parser = ArgumentParser(description="Training script parameters")
@@ -425,25 +449,37 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default=None)
-
+ 
     parser.add_argument("--no_dome", action="store_true", default=False)
     parser.add_argument("--outdoor", action="store_true", default=False)
-
+ 
+    # Gradient-gated densification threshold.
+    # Triangles with avg accumulated vertex-gradient norm above this value become
+    # densification candidates. Tune based on [grad_gate] diagnostic output.
+    # Start ~5e-5 for garden/outdoor; watch candidate fraction after first 2K iters.
+    parser.add_argument("--densify_grad_threshold", type=float, default=5e-5)
+ 
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
-
+ 
     print("Optimizing " + args.model_path)
-
+ 
     lpips_fn = lpips.LPIPS(net="vgg").to(device="cuda")
-
+ 
     # Initialize system state (RNG)
     safe_state(args.quiet)
-
+ 
     # Configure and run training
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
+ 
+    # Inject CLI-provided threshold into the OptimizationParams bundle so
+    # triangle_model.training_setup picks it up via getattr(training_args, ...).
+    opt_extracted = op.extract(args)
+    opt_extracted.densify_grad_threshold = args.densify_grad_threshold
+ 
     training(
         lp.extract(args),
-        op.extract(args),
+        opt_extracted,
         pp.extract(args),
         args.no_dome,
         args.outdoor,
@@ -452,6 +488,7 @@ if __name__ == "__main__":
         args.start_checkpoint,
         args.debug_from,
     )
-
+ 
     # All done
     print("\nTraining complete.")
+ 

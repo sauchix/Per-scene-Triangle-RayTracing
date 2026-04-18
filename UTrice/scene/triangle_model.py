@@ -575,7 +575,7 @@ class TriangleModel:
         # triangles into the densification candidate pool. Replaces the old
         # schedule (target_num = add_shape * current). Default is conservative;
         # tune based on the [grad_gate] diagnostic printed in add_new_gs.
-        self.densify_grad_threshold = getattr(training_args, 'densify_grad_threshold', 5e-5)
+        self.densify_grad_threshold = getattr(training_args, 'densify_grad_threshold', 5e-4)
         print(f"[triangle_model] densify_grad_threshold = {self.densify_grad_threshold:.3e}")
 
         # Default exponent LR to sigma's if caller didn't specify. Both are
