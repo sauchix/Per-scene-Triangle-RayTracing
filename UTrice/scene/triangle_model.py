@@ -565,7 +565,7 @@ class TriangleModel:
             {'params': [self._features_rest], 'lr': lr_features / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': lr_opacity, "name": "opacity"},
             {'params': [self._triangles_points], 'lr': lr_triangles_points_init, "name": "triangles_points"},
-            {'params': [self._sigma], 'lr': 0.0, "name": "sigma"},
+            {'params': [self._sigma], 'lr': lr_sigma, "name": "sigma"},
             {'params': [self._exponents], 'lr': lr_exponents, "name": "exponents"},
             {'params': [self._mask], 'lr':  0, "name": "mask"}
         ]
@@ -852,6 +852,15 @@ class TriangleModel:
         small_mask = ~big_mask
         big_indices   = add_idx[big_mask]
         small_indices = add_idx[small_mask]
+
+        # Diagnostic: show split vs clone counts per densification round.
+        # split: 1 triangle -> 4 children, net change +3 per split.
+        # clone: 1 triangle -> 2 children (parent + noisy copy), net change +1.
+        # dead: triangles being pruned this round.
+        print(f"  [densify] split: {big_indices.shape[0]} (+{big_indices.shape[0] * 3} net)  "
+              f"clone: {small_indices.shape[0]} (+{small_indices.shape[0]} net)  "
+              f"dead: {int(dead_mask.sum().item())}  "
+              f"current: {current_num_points}")
 
         num_big = big_indices.shape[0]
         if num_big > 0:
