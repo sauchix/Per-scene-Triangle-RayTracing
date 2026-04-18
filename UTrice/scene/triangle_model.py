@@ -207,6 +207,13 @@ class TriangleModel:
 
         self.max_scaling = torch.empty(0)
 
+        # Per-triangle accumulated vertex gradient magnitude between densifications.
+        # Feeds the gradient-gated densifier: only triangles with high accumulated
+        # gradient (actively struggling to fit) become densification candidates.
+        # denom counts the number of frames each triangle participated in.
+        self.triangle_grad_accum = torch.empty(0)
+        self.triangle_grad_denom = torch.empty(0)
+
         self._num_points_per_triangle = torch.empty(0)
         self._cumsum_of_points_per_triangle = torch.empty(0)
         self._number_of_points = 0
@@ -295,6 +302,12 @@ class TriangleModel:
         self._num_points_per_triangle = tensor_num_points_per_triangle
         self._cumsum_of_points_per_triangle = cumsum_of_points_per_triangle
         self._number_of_points = number_of_points
+
+        # Gradient accumulators start fresh each load - they are per-round signals,
+        # not persistent state. Resetting to zero is correct.
+        num_tri = self._triangles_points.shape[0]
+        self.triangle_grad_accum = torch.zeros(num_tri, dtype=torch.float, device="cuda")
+        self.triangle_grad_denom = torch.zeros(num_tri, dtype=torch.float, device="cuda")
 
         l = [
             {'params': [self._features_dc], 'lr': 0.00001, "name": "f_dc"},
@@ -493,6 +506,8 @@ class TriangleModel:
         self.triangle_area = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
         self.image_size = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
         self.importance_score = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
+        self.triangle_grad_accum = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
+        self.triangle_grad_denom = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
 
     def create_from_tensors(self, *, triangles_points, features_dc, features_rest, opacity, sigma, exponents=None, mask=None):
         """Minimal helper to bootstrap the model from precomputed tensors."""
@@ -534,6 +549,8 @@ class TriangleModel:
         self.triangle_area = zeros_vec.clone()
         self.image_size = zeros_vec.clone()
         self.importance_score = zeros_vec.clone()
+        self.triangle_grad_accum = zeros_vec.clone()
+        self.triangle_grad_denom = zeros_vec.clone()
         self.denom = torch.zeros((self._triangles_points.shape[0], 1), device=device, dtype=torch.float32)
 
         if self._triangles_points.numel():
@@ -553,6 +570,13 @@ class TriangleModel:
         self.max_noise_factor = training_args.max_noise_factor
 
         self.add_shape = training_args.add_shape
+
+        # Threshold on average per-triangle vertex-gradient norm for admitting
+        # triangles into the densification candidate pool. Replaces the old
+        # schedule (target_num = add_shape * current). Default is conservative;
+        # tune based on the [grad_gate] diagnostic printed in add_new_gs.
+        self.densify_grad_threshold = getattr(training_args, 'densify_grad_threshold', 1e-6)
+        print(f"[triangle_model] densify_grad_threshold = {self.densify_grad_threshold:.3e}")
 
         # Default exponent LR to sigma's if caller didn't specify. Both are
         # per-triangle shape parameters with similar dynamic range.
@@ -695,6 +719,8 @@ class TriangleModel:
         self.max_radii2D = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.max_density_factor = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.triangle_area = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_accum = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_denom = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
 
         self.max_scaling = torch.cat((self.max_scaling, torch.zeros(new_opacities.shape[0], device="cuda")),dim=0)
 
@@ -824,29 +850,54 @@ class TriangleModel:
         self._number_of_points = number_of_points
 
     def add_new_gs(self, cap_max, oddGroup=True, dead_mask=None):
+        # Gradient-gated densification (replaces the old multiplicative schedule).
+        #
+        # Selection rule: a triangle becomes a densification candidate iff its
+        # average accumulated vertex-gradient norm exceeds self.densify_grad_threshold.
+        # This mirrors the 3DGS/3DGRT densifier, and is the mechanism by which the
+        # Dirichlet bubble's per-triangle expressivity translates into fewer
+        # primitives at convergence: triangles whose exponents have absorbed the
+        # content's anisotropy see small gradients, fail the gate, and don't split.
+        #
+        # The `oddGroup` argument is kept for API compatibility but unused --
+        # selection is now deterministic, not probabilistic.
         current_num_points = self._opacity.shape[0]
-        target_num = min(cap_max, int(self.add_shape * current_num_points))
-        num_gs = max(0, target_num - current_num_points)
 
-        num_gs += dead_mask.sum()
+        avg_grad = self.triangle_grad_accum / self.triangle_grad_denom.clamp(min=1.0)
 
-        if num_gs <= 0:
+        candidate_mask = avg_grad > self.densify_grad_threshold
+        if dead_mask is not None:
+            candidate_mask = candidate_mask & (~dead_mask.bool())
+
+        # Diagnostic: gradient distribution before the gate. Use this to tune
+        # self.densify_grad_threshold -- values too high -> no growth, too low ->
+        # same runaway growth as scheduled densification.
+        valid_grad = avg_grad[self.triangle_grad_denom > 0]
+        if valid_grad.numel() > 0:
+            print(f"  [grad_gate] avg_grad min={valid_grad.min().item():.3e} "
+                  f"mean={valid_grad.mean().item():.3e} "
+                  f"median={valid_grad.median().item():.3e} "
+                  f"max={valid_grad.max().item():.3e}  "
+                  f"threshold={self.densify_grad_threshold:.3e}  "
+                  f"candidates={int(candidate_mask.sum().item())} / {current_num_points}")
+
+        add_idx = candidate_mask.nonzero(as_tuple=True)[0]
+
+        # Respect cap_max. Worst case each candidate becomes a split -> +3 net.
+        # Use that conservative estimate to cap candidates before going further.
+        max_new_net = max(0, cap_max - current_num_points)
+        max_candidates = max_new_net // 3 if max_new_net > 0 else 0
+        if add_idx.numel() > max_candidates and max_candidates > 0:
+            grad_values = avg_grad[add_idx]
+            _, top_k = torch.topk(grad_values, max_candidates)
+            add_idx = add_idx[top_k]
+
+        # Nothing to do (and no triangles to kill): bail out.
+        dead_count = int(dead_mask.sum().item()) if dead_mask is not None else 0
+        if add_idx.numel() == 0 and dead_count == 0:
             return 0
 
-        if oddGroup:
-            probs = self.get_opacity.squeeze(-1) 
-        else:
-            eps = torch.finfo(torch.float32).eps
-            probs = self.get_sigma.squeeze(-1) 
-            probs = 1 / (probs + eps)
-            
-        probs[dead_mask] = 0
-        
         compar = self.image_size
-        big_mask   = compar > self.split_size
-        # print(f"big_mask :{big_mask.sum()}")
-
-        add_idx = self._sample_alives(probs=probs, num=num_gs, big_mask=big_mask)
 
         big_mask   = compar[add_idx] > self.split_size
         small_mask = ~big_mask
@@ -859,7 +910,7 @@ class TriangleModel:
         # dead: triangles being pruned this round.
         print(f"  [densify] split: {big_indices.shape[0]} (+{big_indices.shape[0] * 3} net)  "
               f"clone: {small_indices.shape[0]} (+{small_indices.shape[0]} net)  "
-              f"dead: {int(dead_mask.sum().item())}  "
+              f"dead: {dead_count}  "
               f"current: {current_num_points}")
 
         num_big = big_indices.shape[0]
@@ -921,12 +972,20 @@ class TriangleModel:
         self.triangle_area = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.image_size = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.importance_score = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_accum = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_denom = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+
+        # Return number of triangles modified this round so train.py can decide
+        # whether to rebuild the BVH (any nonzero value triggers a rebuild).
+        return add_idx.numel() + dead_count
 
     def remove_final_points(self, mask):
         self.prune_points(mask)
         self.triangle_area = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.image_size = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
         self.importance_score = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_accum = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
+        self.triangle_grad_denom = torch.zeros((self.get_triangles_points.shape[0]), device="cuda")
 
 
     def reset_opacity(self, sigma_reset):

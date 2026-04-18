@@ -191,26 +191,18 @@ def training(
 
         loss.backward()
 
-        if iteration % 1000 == 0:
-            with torch.no_grad():
-                exp_act = triangles.get_exponents          # activated (a,b,c) per triangle
-                sig_act = triangles.get_sigma              # activated sigma per triangle
-                print(f"\n[iter {iteration}] primitives: {triangles.get_number_of_points}")
-                print(f"  exponents activated: mean={exp_act.mean(dim=0).tolist()}  "
-                    f"std={exp_act.std(dim=0).tolist()}  "
-                    f"min={exp_act.min().item():.4f}  max={exp_act.max().item():.4f}")
-                print(f"  fraction of exponents at floor (<0.05): "
-                    f"{(exp_act < 0.05).float().mean().item():.3f}")
-                print(f"  sigma activated: mean={sig_act.mean().item():.4f}  "
-                    f"std={sig_act.std().item():.4f}")
-                if triangles._exponents.grad is not None:
-                    grad_e = triangles._exponents.grad
-                    grad_s = triangles._sigma.grad
-                    print(f"  |dL/d(a,b,c)| mean: {grad_e.abs().mean().item():.4e}")
-                    print(f"  |dL/dsigma|   mean: {grad_s.abs().mean().item():.4e}")
-                    print(f"  ratio (exp/sig): "
-                        f"{grad_e.abs().mean().item() / (grad_s.abs().mean().item() + 1e-12):.4f}")
-                    
+        # Accumulate per-triangle vertex-gradient magnitude between densifications.
+        # Feeds the gradient-gated densifier in add_new_gs: triangles whose
+        # Dirichlet exponents have absorbed their content's anisotropy see
+        # smaller vertex gradients and won't pass the split threshold.
+        # MUST run after loss.backward() and before optimizer.zero_grad().
+        with torch.no_grad():
+            if triangles._triangles_points.grad is not None:
+                # shape: (P, 3, 3) -> (P,). Frobenius norm of per-triangle gradient.
+                g = triangles._triangles_points.grad.view(-1, 9).norm(dim=1)
+                triangles.triangle_grad_accum += g
+                triangles.triangle_grad_denom += (g > 0).float()
+
         iter_end.record()
 
         with torch.no_grad():
