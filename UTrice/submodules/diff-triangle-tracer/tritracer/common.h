@@ -16,7 +16,8 @@
 */
 
 #pragma once
-
+#include "config.h"    // for STEP_EPSILON (used in hit_sphere)
+#include <cstdint>     // for uint8_t, uint32_t (used in extract_sphere)
 #include "auxiliary.h"
 #include "vecmath.h"
 #include <math.h>
