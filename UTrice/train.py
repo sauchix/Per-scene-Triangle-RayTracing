@@ -191,6 +191,26 @@ def training(
 
         loss.backward()
 
+        if iteration % 1000 == 0:
+            with torch.no_grad():
+                exp_act = triangles.get_exponents          # activated (a,b,c) per triangle
+                sig_act = triangles.get_sigma              # activated sigma per triangle
+                print(f"\n[iter {iteration}] primitives: {triangles.get_number_of_points}")
+                print(f"  exponents activated: mean={exp_act.mean(dim=0).tolist()}  "
+                    f"std={exp_act.std(dim=0).tolist()}  "
+                    f"min={exp_act.min().item():.4f}  max={exp_act.max().item():.4f}")
+                print(f"  fraction of exponents at floor (<0.05): "
+                    f"{(exp_act < 0.05).float().mean().item():.3f}")
+                print(f"  sigma activated: mean={sig_act.mean().item():.4f}  "
+                    f"std={sig_act.std().item():.4f}")
+                if triangles._exponents.grad is not None:
+                    grad_e = triangles._exponents.grad
+                    grad_s = triangles._sigma.grad
+                    print(f"  |dL/d(a,b,c)| mean: {grad_e.abs().mean().item():.4e}")
+                    print(f"  |dL/dsigma|   mean: {grad_s.abs().mean().item():.4e}")
+                    print(f"  ratio (exp/sig): "
+                        f"{grad_e.abs().mean().item() / (grad_s.abs().mean().item() + 1e-12):.4f}")
+                    
         iter_end.record()
 
         with torch.no_grad():
