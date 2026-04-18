@@ -1,16 +1,18 @@
 /*
- Copyright (c) 2025 Changhe Liu 
- Licensed under the Apache License, Version 2.0. 
+ Copyright (c) 2025 Changhe Liu
+ Licensed under the Apache License, Version 2.0.
 
  For inquiries contact lch01234@gmail.com
 
- Modified for Design B1:
- - computeWindowFuncBary now takes hit_p (world-space intersection point) and
-   computes barycentrics via sub-triangle signed areas. Used by the backward
-   raygen to reconstruct (u,v,w) for vertex-gradient propagation; the forward
-   path gets Cx from the payload and never calls this.
- - Implements the product-form (cubic Bernstein bubble) window: rho = 27*u*v*w.
- - Legacy UTrice SDF window function (computeWindowFunc) removed.
+ Modified for Anisotropic Bubble:
+ - New helper `evalAnisotropicBubble(u, v, w, a, b, c)` computes the
+   Dirichlet bubble in log space. Shared between the anyhit shader
+   (closestk.h) and the backward raygen (backward.cu) so the two
+   paths cannot drift.
+ - `computeWindowFuncBary` and the legacy `computeWindowFunc` shim now
+   take the per-triangle `exponents` array in addition to `sigmas`.
+ - Setting (a, b, c) = (1, 1, 1) recovers the cubic Bernstein bubble
+   (Z = 27, peak at centroid with value 1). Safe initialization.
 */
 
 #pragma once
@@ -62,26 +64,78 @@ computeColorFromSH(const int idx, const int deg, const int max_coeffs, float3 di
   return make_float3(max(result.x, 0.f), max(result.y, 0.f), max(result.z, 0.f));
 }
 
-// Product-form (cubic Bernstein bubble) window function.
+
+// ---------------------------------------------------------------------------
+// Anisotropic Dirichlet bubble window function.
 //
-// Given triangle vertices (A, B, C) and a hit point in its plane, computes:
+//   bubble(u, v, w; a, b, c) = Z(a, b, c) * u^a * v^b * w^c
+//   Z(a, b, c) = (a + b + c)^(a + b + c) / (a^a * b^b * c^c)
+//
+// Properties:
+//   - vanishes on all three edges (any bary coord == 0)
+//   - peak at (u*, v*, w*) = (a, b, c) / (a + b + c)
+//   - peak value == 1 by construction of Z (Dirichlet-mode normalization)
+//   - (a, b, c) = (1, 1, 1) reproduces 27 * u * v * w exactly
+//
+// Evaluated in log space for stability:
+//   log Z      = s log s - a log a - b log b - c log c,    s = a + b + c
+//   log bubble = log Z + a log u + b log v + c log w
+//
+// Early-returns 0 if any bary coord is at or below EPS. For any positive
+// exponent the limit u^a -> 0 as u -> 0, so this matches the math and
+// dodges log(0). Exponents are assumed strictly positive (enforced by
+// the Python parameterization, e.g. softplus of raw params).
+// ---------------------------------------------------------------------------
+static __device__ __inline__ float evalAnisotropicBubble(
+    const float u, const float v, const float w,
+    const float a, const float b, const float c) {
+  constexpr float EPS = 1e-8f;
+
+  // On-edge hit: bubble is exactly 0 for positive exponents. Also avoids log(0).
+  if (u <= EPS || v <= EPS || w <= EPS) {
+    return 0.0f;
+  }
+
+  const float s = a + b + c;
+
+  // log Z = s*log(s) - (a*log(a) + b*log(b) + c*log(c))
+  const float logZ = s * __logf(s) - a * __logf(a) - b * __logf(b) - c * __logf(c);
+
+  // log bubble = log Z + a*log(u) + b*log(v) + c*log(w)
+  const float log_bubble = logZ + a * __logf(u) + b * __logf(v) + c * __logf(w);
+
+  // Clamp to [0, 1]. Theoretical max is 1 at the peak, but float error can
+  // push __expf slightly above it. Downstream backward code treats the top
+  // clamp as having zero subgradient.
+  const float bubble = __expf(log_bubble);
+  return fminf(1.0f, bubble);
+}
+
+
+// Anisotropic Dirichlet bubble window function (backward-path variant).
+//
+// Given triangle vertices (A, B, C) and a hit point on its plane, computes:
 //   (u, v, w) barycentric coordinates via signed sub-triangle areas
-//   bubble = 27 * u * v * w          (peaks at centroid, vanishes on edges)
-//   Cx     = bubble ^ sigma          (sigma doubles as the power-form exponent)
+//   bubble  = Z(a, b, c) * u^a * v^b * w^c   (clamped to [0, 1])
+//   Cx      = bubble ^ sigma                 (sigma = outer sharpness)
 //
-// This is used only by the backward pass to reconstruct (u,v,w) from (hit_p, A,B,C)
-// for propagating vertex gradients. The forward pass gets Cx directly from the
-// payload, where it was computed in anyhit using OptiX-native barycentrics.
+// Forward compositing never calls this: the anyhit in closestk.h computes
+// Cx directly from OptiX-native barycentrics and stows it in the payload.
+// The backward pass calls this to reconstruct (u, v, w) from (hit_p, A,B,C)
+// for vertex-gradient propagation; bubble and bary_coords flow out so the
+// backward can chain dL/dbubble -> dL/d(u,v,w) -> dL/d(vertices) and
+// dL/d(a, b, c).
 static __device__ __inline__ void computeWindowFuncBary(
     const int prim_idx,
     const int prim_vert_offset,
     const float3 *vertices,
     const float3 hit_p,
     const float *sigmas,
+    const float3 *exponents,   // per-triangle (a, b, c); see params.h
     float &Cx,
     float3 &face_normal,
-    float &bubble,              // 27 * u * v * w, clamped to [0, 1]
-    float bary_coords[3]) {     // [u opp A, v opp B, w opp C]
+    float &bubble,             // Z * u^a * v^b * w^c, clamped to [0, 1]
+    float bary_coords[3]) {    // [u opp A, v opp B, w opp C]
 
   float3 A = vertices[prim_vert_offset];
   float3 B = vertices[prim_vert_offset + 1];
@@ -112,13 +166,13 @@ static __device__ __inline__ void computeWindowFuncBary(
   bary_coords[2] = w;
 
   // Clamp per-component to absorb sub-ulp negatives on exact-edge hits.
-  float u_c = fmaxf(0.0f, u);
-  float v_c = fmaxf(0.0f, v);
-  float w_c = fmaxf(0.0f, w);
+  const float u_c = fmaxf(0.0f, u);
+  const float v_c = fmaxf(0.0f, v);
+  const float w_c = fmaxf(0.0f, w);
 
-  // Cubic bubble window.
-  bubble = 27.0f * u_c * v_c * w_c;
-  bubble = fminf(1.0f, bubble);
+  // Per-triangle Dirichlet exponents (a, b, c).
+  const float3 abc = exponents[prim_idx];
+  bubble = evalAnisotropicBubble(u_c, v_c, w_c, abc.x, abc.y, abc.z);
 
   Cx = __powf(bubble, sigmas[prim_idx]);
 }
@@ -130,6 +184,7 @@ static __device__ __inline__ void computeWindowFunc(
     const float3 *vertices,
     const float3 hit_p,
     const float *sigmas,
+    const float3 *exponents,   // per-triangle (a, b, c); see params.h
     float &Cx,
     float3 &face_normal,
     float &phi_final,
@@ -139,10 +194,13 @@ static __device__ __inline__ void computeWindowFunc(
   float bubble;
   float bary_coords[3];
   computeWindowFuncBary(
-      prim_idx, prim_vert_offset, vertices, hit_p, sigmas,
+      prim_idx, prim_vert_offset, vertices, hit_p, sigmas, exponents,
       Cx, face_normal, bubble, bary_coords);
 
-  // Legacy outputs — unused under the product-form window.
+  // Legacy outputs — kept for call-site compatibility. Under the Dirichlet
+  // bubble, phi_final / phi_max no longer carry their original SDF meaning;
+  // we expose the bubble value itself, which is what reflect/refract/envlight
+  // actually consume for falloff checks.
   phi_final = bubble;
   phi_max   = bubble;
   if (distances != nullptr) {

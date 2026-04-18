@@ -4,22 +4,35 @@
 
  For inquiries contact lch01234@gmail.com
 
- Modified for Design B1:
- - anyhit evaluates the product-form barycentric window function using
-   OptiX-native barycentrics (optixGetTriangleBarycentrics).
- - Sorted k-nearest insertion carries Cx alongside (prim_idx, t).
- - CHUNK_SIZE=10; payload uses 30 registers (3 per hit) of the 32-register cap.
+ Modified for Anisotropic Bubble:
+ - anyhit now evaluates the anisotropic Dirichlet bubble window via the
+   shared helper `evalAnisotropicBubble` in common.h:
+       bubble = Z(a, b, c) * u^a * v^b * w^c
+       Cx     = bubble ^ sigma
+   Per-triangle exponents (a, b, c) are loaded from params.exponents.
+   Setting (a, b, c) = (1, 1, 1) reproduces the cubic Bernstein bubble.
+ - Barycentric labelling is now consistent with common.h:
+       u = weight at V0   (paired with exponent a = exponents[p].x)
+       v = weight at V1   (paired with exponent b = exponents[p].y)
+       w = weight at V2   (paired with exponent c = exponents[p].z)
+   The previous file used a different u/v/w assignment; this was benign
+   under the symmetric 27*u*v*w bubble but would silently corrupt gradients
+   under the anisotropic form. Do NOT reshuffle without updating common.h
+   AND backward.cu in lockstep.
+ - Payload layout unchanged: 10 hits x (prim_idx, t, Cx) = 30 regs of 32.
 */
 
 // Closest-k volumetric tracing algorithm: https://gaussiantracer.github.io/
 #pragma once
 
+#include "common.h"
 #include "config.h"
 #include "optix_device.h"
 #include "params.h"
 
 // Forward declaration of params; the definition lives in forward.cu / backward.cu.
-// anyhit reads params.sigma to evaluate the window function during BVH traversal.
+// anyhit reads params.sigma and params.exponents to evaluate the window function
+// during BVH traversal.
 extern "C" __constant__ Params params;
 
 using RayPayload = RayHit[CHUNK_SIZE];
@@ -99,25 +112,36 @@ static __device__ __inline__ void anyhit() {
   const float    t_hit    = optixGetRayTmax();
 
   // Native barycentrics from Moller-Trumbore inside the BVH intersection.
-  // OptiX convention: P = (1 - u - v) * V0 + u * V1 + v * V2
-  const float2 bc  = optixGetTriangleBarycentrics();
-  const float  w_b = 1.0f - bc.x - bc.y;  // barycentric opposite V0
-  const float  u_b = bc.x;                // barycentric opposite V1
-  const float  v_b = bc.y;                // barycentric opposite V2
+  // OptiX convention:  P = (1 - bc.x - bc.y) * V0 + bc.x * V1 + bc.y * V2.
+  //
+  // We relabel to match common.h:
+  //   u = weight at V0   (1 at V0, 0 on edge V1-V2)   <-> exponent a (.x)
+  //   v = weight at V1   (1 at V1, 0 on edge V0-V2)   <-> exponent b (.y)
+  //   w = weight at V2   (1 at V2, 0 on edge V0-V1)   <-> exponent c (.z)
+  //
+  // CRITICAL: this pairing MUST stay in lockstep with common.h
+  // (computeWindowFuncBary) and backward.cu (computeWindowFuncBaryBwd).
+  // Swapping any two silently corrupts gradients — no crash, no NaN, just
+  // wrong convergence.
+  const float2 bc = optixGetTriangleBarycentrics();
+  const float  u  = 1.0f - bc.x - bc.y;  // weight at V0
+  const float  v  = bc.x;                // weight at V1
+  const float  w  = bc.y;                // weight at V2
 
-  // Clamp sub-ulp negatives on exact-edge hits.
-  const float w_c = fmaxf(0.0f, w_b);
-  const float u_c = fmaxf(0.0f, u_b);
-  const float v_c = fmaxf(0.0f, v_b);
+  // Clamp sub-ulp negatives on exact-edge hits before feeding to the log.
+  const float u_c = fmaxf(0.0f, u);
+  const float v_c = fmaxf(0.0f, v);
+  const float w_c = fmaxf(0.0f, w);
 
-  // Cubic bubble window: rho = 27 * w * u * v.
-  //   peaks at centroid (w = u = v = 1/3) with value 1
-  //   vanishes on all three edges
-  //   degree-3 Bernstein / FEM bubble basis
-  float bubble = 27.0f * w_c * u_c * v_c;
-  bubble = fminf(1.0f, bubble);
+  // Anisotropic Dirichlet bubble:
+  //   bubble = Z(a, b, c) * u^a * v^b * w^c
+  // peaks at (a, b, c) / (a + b + c) with value 1 by normalization.
+  // evalAnisotropicBubble is log-space for stability and clamped to [0, 1].
+  const float3 abc    = params.exponents[prim_idx];
+  const float  bubble = evalAnisotropicBubble(u_c, v_c, w_c, abc.x, abc.y, abc.z);
 
-  // sigma acts as the power-form exponent: sigma=1 gives the plain cubic bubble.
+  // sigma: outer sharpness exponent. sigma = 1 with (a, b, c) = (1, 1, 1)
+  // reproduces the plain cubic Bernstein bubble.
   const float sigma = params.sigma[prim_idx];
   const float Cx    = __powf(bubble, sigma);
 

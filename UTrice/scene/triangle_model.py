@@ -191,6 +191,7 @@ class TriangleModel:
     def __init__(self, sh_degree : int):
         self._triangles_points = torch.empty(0)
         self._sigma = torch.empty(0)
+        self._exponents = torch.empty(0)
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree  
         self._features_dc = torch.empty(0)
@@ -230,6 +231,7 @@ class TriangleModel:
 
         point_cloud_state_dict["triangles_points"] = self._triangles_points
         point_cloud_state_dict["sigma"] = self._sigma
+        point_cloud_state_dict["exponents"] = self._exponents
         point_cloud_state_dict["active_sh_degree"] = self.active_sh_degree
         point_cloud_state_dict["features_dc"] = self._features_dc
         point_cloud_state_dict["features_rest"] = self._features_rest
@@ -263,7 +265,20 @@ class TriangleModel:
 
         self._triangles_points = point_cloud_state_dict["triangles_points"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
         self._sigma = point_cloud_state_dict["sigma"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
-        self.active_sh_degree = point_cloud_state_dict["active_sh_degree"] 
+
+        # Anisotropic Dirichlet exponents (a, b, c) per triangle, shape (P, 3).
+        # Backward-compat: old checkpoints don't have exponents; fall back to
+        # raw init value that activates to 1.0 (cubic bubble regression).
+        if "exponents" in point_cloud_state_dict:
+            self._exponents = point_cloud_state_dict["exponents"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
+        else:
+            print("Checkpoint has no 'exponents' field; initializing to cubic-bubble default (a,b,c)=(1,1,1).")
+            init_raw = self.inverse_exponential_activation(
+                torch.ones((self._triangles_points.size(0), 3), dtype=torch.float32, device="cuda")
+            )
+            self._exponents = init_raw.detach().clone().requires_grad_(True)
+
+        self.active_sh_degree = point_cloud_state_dict["active_sh_degree"]
         self._features_dc = point_cloud_state_dict["features_dc"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
         self._features_rest = point_cloud_state_dict["features_rest"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
         self._opacity = point_cloud_state_dict["opacity"][i:i+plus].to("cuda").to(torch.float32).detach().clone().requires_grad_(True)
@@ -287,6 +302,7 @@ class TriangleModel:
             {'params': [self._opacity], 'lr': 0.00001, "name": "opacity"},
             {'params': [self._triangles_points], 'lr': 0.00001, "name": "triangles_points"},
             {'params': [self._sigma], 'lr': 0.00001, "name": "sigma"},
+            {'params': [self._exponents], 'lr': 0.00001, "name": "exponents"},
             {'params': [self._mask], 'lr':  0.00001, "name": "mask"}
         ]
 
@@ -348,6 +364,14 @@ class TriangleModel:
     @property
     def get_sigma(self):
         return self.exponential_activation(self._sigma)
+
+    @property
+    def get_exponents(self):
+        # Anisotropic Dirichlet exponents (a, b, c) per triangle. Shape (P, 3).
+        # Shares the 0.01 + exp(x) activation with sigma to enforce positivity
+        # with a 0.01 floor. Raw init log(0.99) activates to 1.0, reproducing
+        # the cubic Bernstein bubble (27*u*v*w) at training start.
+        return self.exponential_activation(self._exponents)
     
     @property
     def get_features(self):
@@ -448,12 +472,17 @@ class TriangleModel:
 
         opacities = inverse_sigmoid(opacity * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
         sigmas = self.inverse_exponential_activation(torch.ones((number_of_points, 1), dtype=torch.float, device="cuda") *  set_sigma)
-                    
+        # Anisotropic Dirichlet exponents (a, b, c). Init raw values so that
+        # the activation 0.01 + exp(x) produces 1.0 per component -> Z=27,
+        # peak at centroid: exactly the cubic Bernstein bubble at t=0.
+        exponents = self.inverse_exponential_activation(torch.ones((number_of_points, 3), dtype=torch.float, device="cuda"))
+
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(features[:,:,1:].transpose(1, 2).contiguous().requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
         self._triangles_points = nn.Parameter(points_per_triangle.to('cuda').requires_grad_(True))
         self._sigma = nn.Parameter(sigmas.requires_grad_(True))
+        self._exponents = nn.Parameter(exponents.requires_grad_(True))
         self._num_points_per_triangle = tensor_num_points_per_triangle
         self._cumsum_of_points_per_triangle = cumsum_of_points_per_triangle
         self._number_of_points = number_of_points
@@ -465,7 +494,7 @@ class TriangleModel:
         self.image_size = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
         self.importance_score = torch.zeros((fused_point_cloud.shape[0]), dtype=torch.float, device="cuda")
 
-    def create_from_tensors(self, *, triangles_points, features_dc, features_rest, opacity, sigma, mask=None):
+    def create_from_tensors(self, *, triangles_points, features_dc, features_rest, opacity, sigma, exponents=None, mask=None):
         """Minimal helper to bootstrap the model from precomputed tensors."""
 
         device = triangles_points.device
@@ -475,6 +504,12 @@ class TriangleModel:
         self._features_rest = nn.Parameter(features_rest.detach().clone().to(device=device, dtype=torch.float32).requires_grad_(True))
         self._opacity = nn.Parameter(self.inverse_opacity_activation(opacity.detach().clone().to(device=device, dtype=torch.float32)).requires_grad_(True))
         self._sigma = nn.Parameter(self.inverse_exponential_activation(sigma.detach().clone().to(device=device, dtype=torch.float32)).requires_grad_(True))
+
+        # Anisotropic Dirichlet exponents. Default to (1, 1, 1) per triangle
+        # if caller didn't specify -> cubic-bubble regression.
+        if exponents is None:
+            exponents = torch.ones((triangles_points.shape[0], 3), device=device, dtype=torch.float32)
+        self._exponents = nn.Parameter(self.inverse_exponential_activation(exponents.detach().clone().to(device=device, dtype=torch.float32)).requires_grad_(True))
 
         if mask is None:
             mask = torch.ones((self._triangles_points.shape[0], 1), device=device, dtype=torch.float32)
@@ -508,7 +543,7 @@ class TriangleModel:
         else:
             self.large = False
 
-    def training_setup(self, training_args, lr_mask, lr_features, lr_opacity, lr_sigma, lr_triangles_points_init):
+    def training_setup(self, training_args, lr_mask, lr_features, lr_opacity, lr_sigma, lr_triangles_points_init, lr_exponents=None):
 
         self.denom = torch.zeros((self.get_triangles_points.shape[0], 1), device="cuda")
 
@@ -519,12 +554,19 @@ class TriangleModel:
 
         self.add_shape = training_args.add_shape
 
+        # Default exponent LR to sigma's if caller didn't specify. Both are
+        # per-triangle shape parameters with similar dynamic range.
+        if lr_exponents is None:
+            lr_exponents = lr_sigma
+        self.lr_exponents = lr_exponents
+
         l = [
             {'params': [self._features_dc], 'lr': lr_features, "name": "f_dc"},
             {'params': [self._features_rest], 'lr': lr_features / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': lr_opacity, "name": "opacity"},
             {'params': [self._triangles_points], 'lr': lr_triangles_points_init, "name": "triangles_points"},
             {'params': [self._sigma], 'lr': lr_sigma, "name": "sigma"},
+            {'params': [self._exponents], 'lr': lr_exponents, "name": "exponents"},
             {'params': [self._mask], 'lr':  0, "name": "mask"}
         ]
 
@@ -597,6 +639,7 @@ class TriangleModel:
             "f_rest": self._features_rest,
             "opacity": self._opacity,
             "sigma" : self._sigma,
+            "exponents": self._exponents,
             "mask": self._mask}
 
         optimizable_tensors = {}
@@ -623,18 +666,20 @@ class TriangleModel:
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
         self._sigma = optimizable_tensors["sigma"] 
+        self._exponents = optimizable_tensors["exponents"]
         self._mask = optimizable_tensors["mask"]
 
         torch.cuda.empty_cache()
         
         return optimizable_tensors
 
-    def densification_postfix(self, new_triangles_points, new_features_dc, new_features_rest, new_opacities, new_sigma, new_mask):
+    def densification_postfix(self, new_triangles_points, new_features_dc, new_features_rest, new_opacities, new_sigma, new_exponents, new_mask):
         d = {"triangles_points": new_triangles_points,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
         "opacity": new_opacities,
         "sigma" : new_sigma,
+        "exponents": new_exponents,
         "mask": new_mask}
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
@@ -643,6 +688,7 @@ class TriangleModel:
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
         self._sigma = optimizable_tensors["sigma"]
+        self._exponents = optimizable_tensors["exponents"]
         self._mask = optimizable_tensors["mask"]
 
         self.denom = torch.zeros((self.get_triangles_points.shape[0], 1), device="cuda")
@@ -693,6 +739,7 @@ class TriangleModel:
                 torch.cat([self._features_rest[idxs], self._features_rest[idxs]], dim=0),
                 torch.cat([opacity_new, opacity_new], dim=0),
                 torch.cat([self._sigma[idxs], self._sigma[idxs]], dim=0),
+                torch.cat([self._exponents[idxs], self._exponents[idxs]], dim=0),
                 torch.cat([self._mask[idxs], torch.ones((n, 1), device=self._mask.device)], dim=0))
 
     def _update_params(self, selected_indices):
@@ -722,9 +769,13 @@ class TriangleModel:
         new_features_rest = self._features_rest[selected_indices].repeat(4, 1, 1)
         new_opacities = self._opacity[selected_indices].repeat(4, 1)
         new_sigma = self._sigma[selected_indices].repeat(4, 1)
+        # All 4 sub-triangles inherit the parent's (a, b, c). They each cover
+        # 1/4 of the parent's area, so the inherited bubble shape is still a
+        # valid starting point — learned later during training.
+        new_exponents = self._exponents[selected_indices].repeat(4, 1)
         new_mask = torch.ones_like(self._mask[selected_indices].repeat(4, 1))
 
-        return new_triangles_points, new_features_dc, new_features_rest, new_opacities, new_sigma, new_mask
+        return new_triangles_points, new_features_dc, new_features_rest, new_opacities, new_sigma, new_exponents, new_mask
 
     def _sample_alives(self, probs, num, big_mask, alive_indices=None):
         probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
@@ -758,6 +809,7 @@ class TriangleModel:
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
         self._sigma = optimizable_tensors["sigma"]
+        self._exponents = optimizable_tensors["exponents"]
         self._mask = optimizable_tensors["mask"]
 
         num_points_per_triangle = []
@@ -809,6 +861,7 @@ class TriangleModel:
             split_features_rest,
             split_opacity,
             split_sigma,
+            split_exponents,
             split_mask) = self._update_params(big_indices)
 
         else:
@@ -817,6 +870,7 @@ class TriangleModel:
             split_features_rest  = torch.empty((0,) + self._features_rest.shape[1:], device=self._features_rest.device)
             split_opacity        = torch.empty((0, 1), device=self._opacity.device)
             split_sigma          = torch.empty((0, 1), device=self._sigma.device)
+            split_exponents      = torch.empty((0, 3), device=self._exponents.device)
             split_mask           = torch.empty((0, 1), device=self._mask.device)
 
 
@@ -827,6 +881,7 @@ class TriangleModel:
             clone_features_rest,
             clone_opacity,
             clone_sigma,
+            clone_exponents,
             clone_mask) = self._update_params_small(small_indices)
 
         else:
@@ -835,6 +890,7 @@ class TriangleModel:
             clone_features_rest  = torch.empty((0,) + self._features_rest.shape[1:], device=self._features_rest.device)
             clone_opacity        = torch.empty((0, 1), device=self._opacity.device)
             clone_sigma          = torch.empty((0, 1), device=self._sigma.device)
+            clone_exponents      = torch.empty((0, 3), device=self._exponents.device)
             clone_mask           = torch.empty((0, 1), device=self._mask.device)
 
         new_triangles_points = torch.cat([split_triangles_points, clone_triangles_points], dim=0)
@@ -842,9 +898,10 @@ class TriangleModel:
         new_features_rest = torch.cat([split_features_rest, clone_features_rest], dim=0)
         new_opacity       = torch.cat([split_opacity,       clone_opacity],       dim=0)
         new_sigma         = torch.cat([split_sigma,         clone_sigma],         dim=0)
+        new_exponents     = torch.cat([split_exponents,     clone_exponents],     dim=0)
         new_mask          = torch.cat([split_mask,          clone_mask],          dim=0)
 
-        self.densification_postfix(new_triangles_points, new_features_dc, new_features_rest, new_opacity, new_sigma, new_mask)
+        self.densification_postfix(new_triangles_points, new_features_dc, new_features_rest, new_opacity, new_sigma, new_exponents, new_mask)
         self.replace_tensors_to_optimizer(inds=add_idx)
 
         mask = torch.zeros(self._opacity.shape[0], dtype=torch.bool)
@@ -874,6 +931,7 @@ class TriangleModel:
         return {
             "triangles_points": self._triangles_points[indices].detach().clone(),
             "sigma": self._sigma[indices].detach().clone(),
+            "exponents": self._exponents[indices].detach().clone(),
             "features_dc": self._features_dc[indices].detach().clone(),
             "features_rest": self._features_rest[indices].detach().clone(),
             "opacity": self._opacity[indices].detach().clone(),
@@ -887,6 +945,7 @@ class TriangleModel:
 
         new_model._triangles_points = self._triangles_points[indices].detach().clone()
         new_model._sigma = self._sigma[indices].detach().clone()
+        new_model._exponents = self._exponents[indices].detach().clone()
         new_model._features_dc = self._features_dc[indices].detach().clone()
         new_model._features_rest = self._features_rest[indices].detach().clone()
         new_model._opacity = self._opacity[indices].detach().clone()

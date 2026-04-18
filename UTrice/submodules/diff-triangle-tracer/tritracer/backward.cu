@@ -4,12 +4,30 @@
 
  For inquiries contact lch01234@gmail.com
 
- Modified for Design B1:
- - computeWindowFuncBaryBwd now implements the product-form (cubic Bernstein
-   bubble) gradient: all three barycentrics contribute, not just the min.
- - The main hit loop takes Cx from the payload (computed in anyhit) for
-   compositing and opacity gradients. For the vertex-gradient path, it
-   reconstructs hit_p and (u,v,w) from (prim_idx, t) via sub-triangle areas.
+ Modified for Anisotropic Bubble:
+ - computeWindowFuncBaryBwd now implements the anisotropic Dirichlet bubble
+   backward:
+       bubble = Z(a,b,c) * u^a * v^b * w^c,   Cx = bubble^sigma
+   with (a, b, c) = exponents[prim_idx] per triangle.
+
+   Gradient chain (log-space, avoids __powf in the hot loop):
+       dL_dlog_bubble := dL/dbubble * bubble = dL/dCx * sigma * Cx
+       dL/du = dL_dlog_bubble * a / u                     (cyclic for v, w)
+       dL/da = dL_dlog_bubble * log( u * s / a )          (cyclic, s = a+b+c)
+
+   At peak (u* = a/s): log(u*s/a) = log(1) = 0, so exponent gradients vanish
+   there — peak value is 1 by construction, independent of exponents.
+
+ - Exponent gradients atomicAdd into params.out_dL_dexponents inside
+   computeWindowFuncBaryBwd (same bary gate as the vertex partials).
+
+ - dL/dsigma unchanged: computed in traceChunkBwd from dL/dCx * Cx * log(bubble).
+
+ - Vertex chain (sub-cross and n-pathway) is geometric and unchanged — only
+   the upstream dL/du, dL/dv, dL/dw values change.
+
+ Sanity: setting (a, b, c) = (1, 1, 1) reproduces the old cubic backward
+   (dL/du = dL_dbubble * 27vw, etc.) exactly.
 */
 
 #include "auxiliary.h"
@@ -105,17 +123,24 @@ __device__ __inline__ void computeColorFromSHBwd(
   }
 }
 
-// Backward for the product-form (cubic Bernstein bubble) window function.
-//   Cx     = bubble ^ sigma
-//   bubble = 27 * u * v * w       (u + v + w == 1, from sub-triangle areas)
+// Backward for the anisotropic Dirichlet bubble window function.
 //
-// Gradient chain:
-//   dL/dbubble = dL/dCx * sigma * bubble^(sigma - 1)
-//   dL/du      = dL/dbubble * 27 * v * w       (cyclic for v, w)
+//   bubble = Z(a, b, c) * u^a * v^b * w^c        (clamped to [0, 1])
+//   Cx     = bubble^sigma
 //
-// Each d(bary_j)/d(vertex) has two contributions: one via the sub-triangle
-// cross product in the numerator, and one via the n=cross(B-A,C-A) in the
-// denominator. Both are handled below.
+// Log-space chain (avoids __powf in the hot path):
+//   dL_dlog_bubble := dL/dbubble * bubble = dL/dCx * sigma * Cx
+//   dL/du  = dL_dlog_bubble * a / u                (cyclic for v, w)
+//   dL/da  = dL_dlog_bubble * log(u * s / a)       (cyclic; s = a + b + c)
+//
+// Exponent gradients are atomicAdd'd into dL_dexponents here (same bary gate
+// as the vertex-side partials). The d(bary)/d(vertex) chain below is purely
+// geometric and identical to the cubic-bubble backward — only the upstream
+// dL_du, dL_dv, dL_dw values differ.
+//
+// Setting (a, b, c) = (1, 1, 1) reproduces the cubic form exactly:
+//   dL/du = dL_dbubble * bubble / u = dL_dbubble * (27 u v w) / u
+//         = dL_dbubble * 27 v w.
 __device__ __inline__ void computeWindowFuncBaryBwd(
     const float3 ray_org,
     const float3 ray_dir,
@@ -125,11 +150,13 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
     const float3 hit_p,
     const float dL_dCx,
     const float Cx,
-    const float bubble,              // 27 * u * v * w in [0, 1]
-    const float bary_coords[3],      // [u opp A, v opp B, w opp C]
+    const float bubble,              // Z * u^a * v^b * w^c, clamped to [0, 1]
+    const float bary_coords[3],      // [u at V0, v at V1, w at V2]
     const float *sigmas,
+    const float3 abc,                // per-triangle exponents (a, b, c)
     const float3 dL_dnormal3D,
-    float *dL_dsigma,
+    float *dL_dsigma,                // unused here; kept for call-site compat
+    float3 *dL_dexponents,           // output: per-triangle (a, b, c) gradient
     float3 *dL_dtriangle,
     const int pix_id) {
 
@@ -142,22 +169,52 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
   const float w = bary_coords[2];
   const float sigma = sigmas[prim_idx];
 
-  // dL/dCx -> dL/dbubble via Cx = bubble^sigma.
-  // Guard both endpoints: at 0 the window is identically zero; at 1 the
-  // fminf(1, ...) clamp in forward has zero subgradient.
-  float dL_dbubble = 0.0f;
-  if (bubble > 1e-8f && bubble < 1.0f - 1e-8f) {
-    dL_dbubble = dL_dCx * sigma * __powf(bubble, sigma - 1.0f);
+  // Clamp bubble gate: zero subgradient at the fminf(1, .) ceiling in forward,
+  // and zero-out when bubble is effectively 0 (on-edge hit).
+  //
+  // Using dL_dlog_bubble = dL/dbubble * bubble = dL/dCx * sigma * Cx
+  //   — mathematically equivalent to dL/dCx * sigma * bubble^(sigma-1) * bubble,
+  //   — but avoids __powf entirely and is numerically better near bubble = 0.
+  constexpr float BUBBLE_EPS = 1e-8f;
+  float dL_dlog_bubble = 0.0f;
+  if (bubble > BUBBLE_EPS && bubble < 1.0f - BUBBLE_EPS) {
+    dL_dlog_bubble = dL_dCx * sigma * Cx;
   }
 
-  // dL/dbubble -> dL/d(each barycentric) via bubble = 27 * u * v * w.
-  // Skip branch if any bary leaked negative (forward clamp zeroed bubble anyway).
+  // Shared bary gate for vertex partials and exponent partials.
+  //   - vertex partials have 1/u etc., need u > 0
+  //   - exponent partials have log(u * s / a), need u > 0 to avoid log(0)
+  // Choose BARY_EPS larger than BUBBLE_EPS to be safe in single precision.
+  constexpr float BARY_EPS = 1e-6f;
+
   float dL_du = 0.0f, dL_dv = 0.0f, dL_dw = 0.0f;
-  if (u >= 0.0f && v >= 0.0f && w >= 0.0f) {
-    dL_du = dL_dbubble * 27.0f * v * w;
-    dL_dv = dL_dbubble * 27.0f * u * w;
-    dL_dw = dL_dbubble * 27.0f * u * v;
+  if (dL_dlog_bubble != 0.0f && u > BARY_EPS && v > BARY_EPS && w > BARY_EPS) {
+    const float a = abc.x;
+    const float b = abc.y;
+    const float c = abc.z;
+    const float s = a + b + c;
+
+    // --- Vertex-path partials: dL/d(bary) = dL_dlog_bubble * exp / bary. -----
+    dL_du = dL_dlog_bubble * a / u;
+    dL_dv = dL_dlog_bubble * b / v;
+    dL_dw = dL_dlog_bubble * c / w;
+
+    // --- Exponent partials: dL/da = dL_dlog_bubble * log(u * s / a). --------
+    // At peak (u = a/s), log(1) = 0, so exponent gradient vanishes exactly —
+    // consistent with peak value being 1 by Dirichlet-mode normalization.
+    const float dL_da = dL_dlog_bubble * __logf(u * s / a);
+    const float dL_db = dL_dlog_bubble * __logf(v * s / b);
+    const float dL_dc = dL_dlog_bubble * __logf(w * s / c);
+    atomicAdd(&dL_dexponents[prim_idx].x, dL_da);
+    atomicAdd(&dL_dexponents[prim_idx].y, dL_db);
+    atomicAdd(&dL_dexponents[prim_idx].z, dL_dc);
   }
+
+  // -------------------------------------------------------------------------
+  // From here down the chain is purely geometric (bary -> vertex positions)
+  // and is identical to the cubic-bubble backward. Only the upstream
+  // dL_du / dL_dv / dL_dw values differ.
+  // -------------------------------------------------------------------------
 
   // Sub-triangle-area backward.
   // For bary_j = s_j / |n|^2 with s_j = dot(sub_cross_j, n):
@@ -185,7 +242,6 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
   float3 dL_dA = {0, 0, 0}, dL_dB = {0, 0, 0}, dL_dC = {0, 0, 0};
 
   // n-pathway: combined across u, v, w.
-  // (d/dA)|n| contributions come from cross identities below.
   float3 adj_n_tot = dL_du * adj_n_u + dL_dv * adj_n_v + dL_dw * adj_n_w;
   dL_dA +=  cross(B - C, adj_n_tot);
   dL_dB +=  cross(C - A, adj_n_tot);
@@ -238,6 +294,7 @@ __device__ __inline__ void traceChunkBwd(
     const int *num_points_per_triangle,
     const int *cumsum_of_points_per_triangle,
     const float *sigmas,
+    const float3 *exponents,              // NEW: per-triangle (a, b, c)
     const float *shs,
     const int sh_degree,
     const int max_coeffs,
@@ -247,6 +304,7 @@ __device__ __inline__ void traceChunkBwd(
     float *dL_dtriangle,
     float *dL_dopacity,
     float *dL_dsigma,
+    float3 *dL_dexponents,                // NEW: output (a, b, c) gradient
     float *dL_dsh) {
 
   float final_depth = out_others[pix_id + DEPTH_OFFSET * H * W];
@@ -300,7 +358,7 @@ __device__ __inline__ void traceChunkBwd(
       int cumsum_for_triangle = cumsum_of_points_per_triangle[prim_idx];
       int prim_vert_offset = cumsum_for_triangle;
 
-      // Reconstruct hit_p and (u,v,w) to drive the vertex gradient.
+      // Reconstruct hit_p and (u, v, w) to drive the vertex + exponent gradient.
       // Cx from payload is authoritative for compositing; Cx_recomputed is
       // discarded (they should match to float precision).
       float3 hit_p = ray_org + hit_t * ray_dir;
@@ -309,7 +367,7 @@ __device__ __inline__ void traceChunkBwd(
       float  bary_coords[3] = {0.f};
       float  Cx_recomputed = 1.f;
       computeWindowFuncBary(
-          prim_idx, prim_vert_offset, vertices, hit_p, sigmas,
+          prim_idx, prim_vert_offset, vertices, hit_p, sigmas, exponents,
           Cx_recomputed, face_normal, bubble, bary_coords);
 
       const float opacity = opacities[prim_idx];
@@ -349,19 +407,23 @@ __device__ __inline__ void traceChunkBwd(
       atomicAdd(&(dL_dopacity[prim_idx]), dL_dalpha * Cx);
 
       // sigma gradient through Cx = bubble^sigma: dL/dsigma = dL/dCx * Cx * ln(bubble).
+      // log(1) = 0 ensures the gradient naturally vanishes at peak; no upper gate needed.
       const float dL_dCx = opacity * dL_dalpha;
       if (bubble > 1e-8f) {
         float dL_dsigma_value = dL_dCx * Cx * __logf(bubble);
         atomicAdd(&dL_dsigma[prim_idx], dL_dsigma_value);
       }
 
-      // Vertex gradient via product-form backward.
+      // Vertex + exponent gradients via anisotropic Dirichlet backward.
+      const float3 abc = exponents[prim_idx];
       float3 dL_dnormal = dL_dnormal2D * blending_weight;
       computeWindowFuncBaryBwd(
           ray_org, ray_dir, prim_idx, prim_vert_offset,
           vertices, hit_p,
           dL_dCx, Cx, bubble, bary_coords, sigmas,
+          abc,
           dL_dnormal, dL_dsigma,
+          dL_dexponents,
           (float3 *)dL_dtriangle, pix_id);
 
       if (shs != nullptr) {
@@ -402,6 +464,7 @@ extern "C" __global__ void __raygen__rg() {
       params.num_points_per_triangle,
       params.cumsum_of_points_per_triangle,
       params.sigma,
+      params.exponents,
       params.shs,
       params.sh_degree,
       params.M,
@@ -411,5 +474,6 @@ extern "C" __global__ void __raygen__rg() {
       params.out_dL_dtriangle,
       params.out_dL_dopacity,
       params.out_dL_dsigma,
+      params.out_dL_dexponents,
       params.out_dL_dsh);
 }

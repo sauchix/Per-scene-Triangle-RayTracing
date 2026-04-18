@@ -27,6 +27,7 @@ def trace(tracer: Tracer, settings: TracerSettings, viewpoint_camera: Camera, pc
     opacity = pc.get_opacity
     triangles_points = pc.get_triangles_points_flatten
     sigma = pc.get_sigma
+    exponents = pc.get_exponents
     num_points_per_triangle = pc.get_num_points_per_triangle
     cumsum_of_points_per_triangle = pc.get_cumsum_of_points_per_triangle
     number_of_points = pc.get_number_of_points
@@ -56,6 +57,7 @@ def trace(tracer: Tracer, settings: TracerSettings, viewpoint_camera: Camera, pc
         ray_d=ray_dir,
         triangles_points=triangles_points,
         sigma=sigma,
+        exponents=exponents,
         num_points_per_triangle=num_points_per_triangle,
         cumsum_of_points_per_triangle=cumsum_of_points_per_triangle,
         number_of_points=number_of_points,

@@ -1,8 +1,14 @@
 /*
- Copyright (c) 2025 Changhe Liu 
- Licensed under the Apache License, Version 2.0. 
+ Copyright (c) 2025 Changhe Liu
+ Licensed under the Apache License, Version 2.0.
 
  For inquiries contact lch01234@gmail.com
+
+ Modified for Anisotropic Bubble:
+ - trace_fwd / trace_bwd accept `exponents` tensor of shape (P, 3); the
+   raw float data is reinterpret-cast to float3* for params.exponents.
+ - trace_bwd allocates a zero tensor dL_dexponents with shape matching
+   `exponents` and returns it as the 5th element of BwdTraceResult.data.
 */
 #include "tracer.h"
 #include "cuda_runtime_api.h"
@@ -18,6 +24,7 @@ FwdTraceResult OptixTracer::trace_fwd(
     const Tensor &ray_d,
     const Tensor &triangles_points,
     const Tensor &sigma,
+    const Tensor &exponents,
     const Tensor &num_points_per_triangle,
     const Tensor &cumsum_of_points_per_triangle,
     const int number_of_points,
@@ -82,6 +89,10 @@ FwdTraceResult OptixTracer::trace_fwd(
   params.M = M;
   params.opacities = opacities.contiguous().data_ptr<float>();
   params.sigma = sigma.contiguous().data_ptr<float>();
+  // Anisotropic Dirichlet exponents (a, b, c) per triangle.
+  // Expected: float32, CUDA, contiguous, shape (P, 3). Python side enforces
+  // positivity (softplus or exp parameterization).
+  params.exponents = reinterpret_cast<float3 *>(exponents.contiguous().data_ptr<float>());
   params.scaling = scaling.contiguous().data_ptr<float>();
 
   // Alloc buffers
@@ -147,6 +158,7 @@ BwdTraceResult OptixTracer::trace_bwd(
     const Tensor &background,
     const Tensor &triangles_points,
     const Tensor &sigma,
+    const Tensor &exponents,
     const torch::Tensor &num_points_per_triangle,
     const torch::Tensor &cumsum_of_points_per_triangle,
     const torch::Tensor &colors,
@@ -180,6 +192,8 @@ BwdTraceResult OptixTracer::trace_bwd(
   params.sh_degree = sh_degree;
   params.opacities = opacities.contiguous().data_ptr<float>();
   params.sigma = sigma.contiguous().data_ptr<float>();
+  // Anisotropic Dirichlet exponents (a, b, c) per triangle.
+  params.exponents = reinterpret_cast<float3 *>(exponents.contiguous().data_ptr<float>());
   params.out_color = colors.contiguous().data_ptr<float>();
   params.out_others = others.contiguous().data_ptr<float>();
   params.scaling = scaling.contiguous().data_ptr<float>();
@@ -205,11 +219,14 @@ BwdTraceResult OptixTracer::trace_bwd(
   torch::Tensor dL_dsigma = torch::zeros_like(sigma);
   torch::Tensor dL_dopacity = torch::zeros_like(opacities);
   torch::Tensor dL_dsh = torch::zeros({P, M, 3}, triangles_points.options());
+  // Exponent gradients: same shape as the input exponents tensor (P, 3).
+  torch::Tensor dL_dexponents = torch::zeros_like(exponents);
 
   params.out_dL_dtriangle = dL_dtriangle.contiguous().data_ptr<float>();
   params.out_dL_dsigma = dL_dsigma.contiguous().data_ptr<float>();
   params.out_dL_dopacity = dL_dopacity.contiguous().data_ptr<float>();
   params.out_dL_dsh = dL_dsh.contiguous().data_ptr<float>();
+  params.out_dL_dexponents = reinterpret_cast<float3 *>(dL_dexponents.contiguous().data_ptr<float>());
 
   CUdeviceptr d_params;
   // Copy params after init
@@ -223,6 +240,6 @@ BwdTraceResult OptixTracer::trace_bwd(
   CUDA_CHECK(cudaFree(reinterpret_cast<void *>(d_params)));
 
   BwdTraceResult res;
-  res.data = std::make_tuple(dL_dtriangle, dL_dsigma, dL_dopacity, dL_dsh);
+  res.data = std::make_tuple(dL_dtriangle, dL_dsigma, dL_dopacity, dL_dsh, dL_dexponents);
   return res;
 }

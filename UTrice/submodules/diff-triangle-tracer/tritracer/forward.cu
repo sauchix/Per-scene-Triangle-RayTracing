@@ -4,13 +4,16 @@
 
  For inquiries contact lch01234@gmail.com
 
- Modified for Design B1:
- - Window function Cx is read from the payload (computed in anyhit from
-   OptiX-native barycentrics). No call to computeWindowFuncBary in raygen.
- - Face normal is still needed for shading; recomputed from vertices, which
-   are typically already cache-resident.
- - Fixes previously missing depth accumulation: D += blending_weight * hit_t.
+ Modified for Anisotropic Bubble:
+ - No code changes required in this file. Window function Cx is read from
+   the payload (computed in anyhit using the shared evalAnisotropicBubble
+   helper and params.exponents). The bubble formula is fully absorbed by
+   closestk.h; traceChunk and the raygen need no knowledge of exponents.
+ - Carried over from Design B1: Cx comes from payload, face_normal is
+   recomputed from vertices (typically cache-resident), depth accumulation
+   is on (D += blending_weight * hit_t).
 */
+
 #include "auxiliary.h"
 #include "closestk.h"
 #include "common.h"

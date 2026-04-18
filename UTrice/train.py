@@ -70,8 +70,11 @@ def training(
     # Load parameters, triangles and scene
     triangles = TriangleModel(dataset.sh_degree)
     scene = Scene(dataset, triangles, opt.set_opacity, opt.triangle_size, opt.nb_points, opt.set_sigma, no_dome)
+    # Anisotropic Dirichlet exponents: use opt.lr_exponents if present in
+    # OptimizationParams, otherwise default to the sigma LR (similar dynamic range).
+    lr_exponents = getattr(opt, "lr_exponents", opt.lr_sigma)
     triangles.training_setup(
-        opt, opt.lr_mask, opt.feature_lr, opt.opacity_lr, opt.lr_sigma, opt.lr_triangles_points_init
+        opt, opt.lr_mask, opt.feature_lr, opt.opacity_lr, opt.lr_sigma, opt.lr_triangles_points_init, lr_exponents
     )
 
     if checkpoint:

@@ -3,6 +3,12 @@
  Licensed under the Apache License, Version 2.0. 
 
  For inquiries contact lch01234@gmail.com
+
+ Modified for Anisotropic Bubble:
+ - traceChunk now receives `exponents` and forwards it to computeWindowFunc.
+   Both traceChunk call sites inside traceEnv pass params.exponents (matching
+   how params.sigma is passed). The bubble formula itself lives in common.h
+   / closestk.h; this file just wires the new parameter through.
 */
 
 #include "auxiliary.h"
@@ -59,6 +65,7 @@ __device__ __inline__ void traceChunk(
     const int *num_points_per_triangle,
     const int *cumsum_of_points_per_triangle,
     const float *sigmas,
+    const float3 *exponents,
     const float *shs,
     const int sh_degree,
     const int max_coeffs,
@@ -89,7 +96,7 @@ __device__ __inline__ void traceChunk(
       float3 face_normal = {0};
       float phi_final = 0.f; // phi/dist
       float phi_x = 0.f;     // max phi
-      computeWindowFunc(prim_idx, prim_offset, vertices, hit_p, sigmas, Cx, face_normal, phi_final, phi_x, nullptr);
+      computeWindowFunc(prim_idx, prim_offset, vertices, hit_p, sigmas, exponents, Cx, face_normal, phi_final, phi_x, nullptr);
 
       // Eq. (2) from 3D Gaussian splatting paper.
       // Obtain alpha by multiplying with Gaussian opacity
@@ -147,6 +154,7 @@ __device__ __inline__ void traceEnv(const int pix_id, float3 ray_org, float3 ray
           params.num_points_per_triangle,
           params.cumsum_of_points_per_triangle,
           params.sigma,
+          params.exponents,
           params.shs,
           params.sh_degree,
           params.M,
@@ -174,6 +182,7 @@ __device__ __inline__ void traceEnv(const int pix_id, float3 ray_org, float3 ray
         params.num_points_per_triangle,
         params.cumsum_of_points_per_triangle,
         params.sigma,
+        params.exponents,
         params.shs,
         params.sh_degree,
         params.M,
