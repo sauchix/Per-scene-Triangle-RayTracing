@@ -862,22 +862,27 @@ class TriangleModel:
         # The `oddGroup` argument is kept for API compatibility but unused --
         # selection is now deterministic, not probabilistic.
         current_num_points = self._opacity.shape[0]
+        raw_avg_grad = self.triangle_grad_accum / self.triangle_grad_denom.clamp(min=1.0)
 
-        avg_grad = self.triangle_grad_accum / self.triangle_grad_denom.clamp(min=1.0)
+        # Size-scaled gate. Large triangles produce inflated per-vertex gradients 
+        ref_size = self.image_size[self.image_size > 0].median().clamp(min=1e-6)
+        avg_grad = raw_avg_grad * (self.image_size / ref_size).clamp(min=1e-6)
 
         candidate_mask = avg_grad > self.densify_grad_threshold
+
         if dead_mask is not None:
             candidate_mask = candidate_mask & (~dead_mask.bool())
 
         # Diagnostic: gradient distribution before the gate. Use this to tune
         # self.densify_grad_threshold -- values too high -> no growth, too low ->
         # same runaway growth as scheduled densification.
-        valid_grad = avg_grad[self.triangle_grad_denom > 0]
-        if valid_grad.numel() > 0:
-            print(f"  [grad_gate] avg_grad min={valid_grad.min().item():.3e} "
-                  f"mean={valid_grad.mean().item():.3e} "
-                  f"median={valid_grad.median().item():.3e} "
-                  f"max={valid_grad.max().item():.3e}  "
+        valid_raw = raw_avg_grad[self.triangle_grad_denom > 0]
+        valid_avg_grad = avg_grad[self.triangle_grad_denom > 0]
+        if valid_avg_grad.numel() > 0:
+            print(f"  [grad_gate] raw mean={valid_raw.mean().item():.3e}  "
+                  f"scaled mean={valid_avg_grad.mean().item():.3e}  "
+                  f"scaled median={valid_avg_grad.median().item():.3e}  "
+                  f"scaled max={valid_avg_grad.max().item():.3e}  "
                   f"threshold={self.densify_grad_threshold:.3e}  "
                   f"candidates={int(candidate_mask.sum().item())} / {current_num_points}")
 
