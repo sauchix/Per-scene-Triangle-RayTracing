@@ -838,6 +838,9 @@ class TriangleModel:
         self._exponents = optimizable_tensors["exponents"]
         self._mask = optimizable_tensors["mask"]
 
+        self.triangle_grad_accum = self.triangle_grad_accum[valid_points_mask]
+        self.triangle_grad_denom = self.triangle_grad_denom[valid_points_mask]
+        
         num_points_per_triangle = []
         for i in range(self._triangles_points.size(0)):
             num_points_per_triangle.append(self._triangles_points[i].shape[0])
