@@ -99,6 +99,7 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
 
     args = get_combined_args(parser)
+    args.debug = True
     print("Rendering " + args.model_path)
 
     # Initialize system state (RNG)
