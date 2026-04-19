@@ -267,58 +267,28 @@ def training(
                 and iteration > opt.densify_from_iter
             ):
                 
-                # diagnostic lines: if avg_grad falls off with radius while denom rises, the
-                # gate is dilution-starved at the periphery
+                    # Minimal dilution check. One sync, no per-bin loop.
                 with torch.no_grad():
                     avg = triangles.triangle_grad_accum / triangles.triangle_grad_denom.clamp(min=1.0)
                     centroids = triangles._triangles_points.mean(dim=1)
                     r = centroids.norm(dim=1)
-
-                    bins = [(0, 2), (2, 5), (5, 10), (10, 25), (25, 1e9)]
-
-                    # Compute everything on GPU first, then sync once at the end.
-                    stats = []
-                    for lo, hi in bins:
-                        mask = (r >= lo) & (r < hi)
-                        n = mask.sum()
-                        if n.item() == 0:  # only sync we can't avoid
-                            continue
-                        denom_active = triangles.triangle_grad_denom[mask]
-                        avg_in_bin = avg[mask]
-                        stats.append((
-                            lo, hi,
-                            n,
-                            avg_in_bin.mean(),
-                            avg_in_bin.median(),
-                            denom_active.mean(),
-                            denom_active.max(),
-                            (avg_in_bin > triangles.densify_grad_threshold).float().mean(),
-                        ))
-
-                    # Single sync barrier here.
-                    print(f"\n[iter {iteration}] radial diagnostic (P={triangles.get_number_of_points})")
-                    for lo, hi, n, m, med, dm, dx, p in stats:
-                        print(f"  r in [{lo:>4},{hi:>5}): n={int(n.item()):>7d}  "
-                            f"avg_grad mean={m.item():.3e}  median={med.item():.3e}  "
-                            f"denom mean={dm.item():>6.1f}  max={dx.item():>6.1f}  "
-                            f"%pass_gate={p.item()*100:.2f}")
-
-                    tri = triangles._triangles_points
-                    e0 = (tri[:, 1] - tri[:, 0]).norm(dim=1)
-                    e1 = (tri[:, 2] - tri[:, 1]).norm(dim=1)
-                    e2 = (tri[:, 0] - tri[:, 2]).norm(dim=1)
-                    max_edge = torch.stack([e0, e1, e2], dim=1).max(dim=1).values
                     scene_r = r.max()
-                    huge_mask = max_edge > 0.25 * scene_r
-                    n_huge_t = huge_mask.sum()
-                    if n_huge_t.item() > 0:
-                        avg_huge = avg[huge_mask]
-                        mean_huge = avg_huge.mean()
-                        passes_huge = (avg_huge > triangles.densify_grad_threshold).float().mean()
-                        # single sync barrier
-                        print(f"  huge tris (edge > 0.25*scene_r): n={int(n_huge_t.item())}  "
-                            f"avg_grad mean={mean_huge.item():.3e}  "
-                            f"%pass_gate={passes_huge.item()*100:.2f}")
+
+                    # Two bins: inner half vs outer half of the scene radius.
+                    inner = r < 0.5 * scene_r
+                    outer = ~inner
+
+                    stats = torch.stack([
+                        avg[inner].mean(),
+                        avg[outer].mean(),
+                        triangles.triangle_grad_denom[inner].mean(),
+                        triangles.triangle_grad_denom[outer].mean(),
+                        (avg[inner] > triangles.densify_grad_threshold).float().mean(),
+                        (avg[outer] > triangles.densify_grad_threshold).float().mean(),
+                    ]).cpu().tolist()  # one sync
+
+                    print(f"[iter {iteration}] inner avg={stats[0]:.2e} denom={stats[2]:.0f} pass={stats[4]*100:.1f}%  "
+                        f"outer avg={stats[1]:.2e} denom={stats[3]:.0f} pass={stats[5]*100:.1f}%")
 
  
                 if number_of_views < 250:
