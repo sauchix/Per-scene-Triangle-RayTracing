@@ -21,7 +21,7 @@ def render_normal(tracer: Tracer, viewpoint_camera: Camera, pc: TriangleModel, p
         bg=bg_color,
         scale_modifier=1.0,
         sh_degree=pc.active_sh_degree,
-        debug=False,
+        debug=pipe.debug,
         rebuild_gas=rebuild_gas,
         extra_params=torch.tensor(0.0, device="cuda"),
     )
