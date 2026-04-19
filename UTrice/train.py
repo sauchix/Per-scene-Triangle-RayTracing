@@ -266,6 +266,54 @@ def training(
                 and iteration % opt.densification_interval == 0
                 and iteration > opt.densify_from_iter
             ):
+                
+                # diagnostic lines: if avg_grad falls off with radius while denom rises, the
+                # gate is dilution-starved at the periphery
+                with torch.no_grad():
+                    avg = triangles.triangle_grad_accum / triangles.triangle_grad_denom.clamp(min=1.0)
+                    centroids = triangles._triangles_points.mean(dim=1)  # (P, 3)
+                    # If you have a known scene center, subtract it here. Origin
+                    # is fine for Mip-NeRF360 since the SfM is roughly centered.
+                    r = centroids.norm(dim=1)
+
+                    # Bin edges in scene units. Adjust to your scene_size --
+                    # for garden these roughly cover near-table to dome.
+                    bins = [(0, 2), (2, 5), (5, 10), (10, 25), (25, 1e9)]
+                    print(f"\n[iter {iteration}] radial diagnostic "
+                          f"(P={triangles.get_number_of_points})")
+                    for lo, hi in bins:
+                        mask = (r >= lo) & (r < hi)
+                        n = int(mask.sum().item())
+                        if n == 0:
+                            continue
+                        denom_active = triangles.triangle_grad_denom[mask]
+                        # Fraction of triangles in this bin that would pass the gate.
+                        passes = (avg[mask] > triangles.densify_grad_threshold).float().mean().item()
+                        print(f"  r in [{lo:>4},{hi:>5}): n={n:>7d}  "
+                              f"avg_grad mean={avg[mask].mean().item():.3e}  "
+                              f"median={avg[mask].median().item():.3e}  "
+                              f"denom mean={denom_active.mean().item():>6.1f}  "
+                              f"max={denom_active.max().item():>6.1f}  "
+                              f"%pass_gate={passes*100:.2f}")
+
+                    # Dome-triangle fate proxy: anything with max edge length
+                    # exceeding 25% of scene radius is almost certainly a
+                    # surviving dome triangle (or undersplit dome descendant).
+                    tri = triangles._triangles_points  # (P, 3, 3)
+                    e0 = (tri[:, 1] - tri[:, 0]).norm(dim=1)
+                    e1 = (tri[:, 2] - tri[:, 1]).norm(dim=1)
+                    e2 = (tri[:, 0] - tri[:, 2]).norm(dim=1)
+                    max_edge = torch.stack([e0, e1, e2], dim=1).max(dim=1).values
+                    scene_r = r.max().item()
+                    huge_mask = max_edge > 0.25 * scene_r
+                    n_huge = int(huge_mask.sum().item())
+                    if n_huge > 0:
+                        avg_huge = avg[huge_mask]
+                        passes_huge = (avg_huge > triangles.densify_grad_threshold).float().mean().item()
+                        print(f"  huge tris (edge > 0.25*scene_r): n={n_huge}  "
+                              f"avg_grad mean={avg_huge.mean().item():.3e}  "
+                              f"%pass_gate={passes_huge*100:.2f}")
+
  
                 if number_of_views < 250:
                     dead_mask = torch.logical_or(
