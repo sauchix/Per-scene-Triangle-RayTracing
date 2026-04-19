@@ -269,7 +269,10 @@ def training(
                 
                     # Minimal dilution check. One sync, no per-bin loop.
                 with torch.no_grad():
-                    avg = triangles.triangle_grad_accum / triangles.triangle_grad_denom.clamp(min=1.0)
+                    raw_avg = triangles.triangle_grad_accum / triangles.triangle_grad_denom.clamp(min=1.0)
+                    ref_size = triangles.image_size[triangles.image_size > 0].median().clamp(min=1e-6)
+                    avg = raw_avg * (triangles.image_size / ref_size).clamp(min=1e-6)
+                    
                     centroids = triangles._triangles_points.mean(dim=1)
                     r = centroids.norm(dim=1)
                     scene_r = r.max()
